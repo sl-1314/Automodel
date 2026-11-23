@@ -42,6 +42,7 @@ from .fused_indices_converter import (
     fused_indices_to_multihot,
 )
 from .moe_utils import (
+    HAS_TE as _MOE_UTILS_HAS_TE,
     permute,
     unpermute,
 )
@@ -337,12 +338,13 @@ class _DeepepManager(_DispatchManager):
 
         self.hidden_shape_before_permute = hidden_states.shape
         assert self.dispatched_probs.dtype == torch.float32, "DeepEP only supports float32 probs"
+        use_fused_permute = self.permute_fusion and _MOE_UTILS_HAS_TE
         hidden_states, permuted_probs, self.reversed_mapping_for_combine = permute(
             hidden_states,
             self.dispatched_routing_map,
             probs=self.dispatched_probs,
             num_out_tokens=self.tokens_per_expert.sum().item(),
-            fused=self.permute_fusion,
+            fused=use_fused_permute,
         )
         if self.router_dtype == "fp64":
             permuted_probs = permuted_probs.to(torch.float64)
@@ -355,12 +357,13 @@ class _DeepepManager(_DispatchManager):
         """
         Restore the hidden states to their original ordering before expert processing
         """
+        use_fused_permute = self.permute_fusion and _MOE_UTILS_HAS_TE
         hidden_states = unpermute(
             hidden_states,
             self.reversed_mapping_for_combine,
             restore_shape=self.hidden_shape_before_permute,
             routing_map=self.dispatched_routing_map,
-            fused=self.permute_fusion,
+            fused=use_fused_permute,
         )
         return hidden_states
 

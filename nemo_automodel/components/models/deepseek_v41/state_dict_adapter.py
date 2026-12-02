@@ -173,7 +173,9 @@ def dequantize_checkpoint_weight(
     if not packed and weight.dtype != torch.float8_e4m3fn:
         raise TypeError(f"Expected packed INT8 FP4 or E4M3 FP8 weights, got {weight.dtype}")
     multiplier = 2 if packed else 1
-    row_block = 1 if packed or rowwise else 32
+    # FP8 dense weights and Engram ``wkv`` use 32-row/32-column tiles; FP4 experts
+    # and FP8 Engram embedding tables (``rowwise=True``) store per-row scales.
+    row_block = 1 if (packed or rowwise) else 32
     global_shape = (weight.shape[0], weight.shape[1] * multiplier)
     local_weight = weight.to_local() if isinstance(weight, DTensor) else weight
     offsets = _local_offsets(weight) if isinstance(weight, DTensor) else (0, 0)
@@ -220,6 +222,7 @@ def dequantize_checkpoint_weight(
                 decoded[:, 1::2] = table[(raw >> 4).long()]
             else:
                 decoded = local_weight[begin:end].float()
+                row_block = 1 if rowwise else 32
             scale_begin = (offsets[0] + begin) // row_block - starts[0]
             scale_end = (offsets[0] + end + row_block - 1) // row_block - starts[0]
             row_ids = (

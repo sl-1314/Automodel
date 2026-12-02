@@ -41,6 +41,7 @@ from nemo_automodel.components.models.deepseek_v41.layers import DeepseekV41Hype
 from nemo_automodel.components.models.deepseek_v41.quantization import quantize_cache
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.layers import MoE
+from nemo_automodel.components.moe.router_replay import RouterReplay
 from nemo_automodel.components.speculative.dspark.common import (
     DSparkForwardOutput,
     build_eval_mask,
@@ -230,6 +231,7 @@ class _DeepseekV41DSparkBlock(nn.Module):
         # As in the backbone block, BackendConfig.fake_balanced_gate keeps the
         # FakeBalancedGate that MoE built.
         if not backend.fake_balanced_gate:
+            RouterReplay.unregister(getattr(self.ffn.gate, "router_replay", None))
             self.ffn.gate = DeepseekV4VisionGate(
                 DeepseekV4Config(vocab_size=config.vocab_size),
                 moe_config,
@@ -315,7 +317,7 @@ class _DeepseekV41DSparkBlock(nn.Module):
         if not hasattr(self, "norm"):
             return _DeepseekV41DSparkStageOutput(streams, ffn_mix.pre, target_hidden_states)
 
-        hidden_states = DeepseekV41HyperConnection.collapse(streams, ffn_mix.pre)
+        hidden_states = DeepseekV41HyperConnection.collapse_plain(streams, ffn_mix.pre)
         normalized_hidden_states = self.norm(hidden_states)
         transition_logits = None
         confidence_pred = None

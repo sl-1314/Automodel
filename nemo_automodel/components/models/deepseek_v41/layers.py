@@ -27,6 +27,12 @@ from torch import nn
 from torch.nn import functional as F
 
 from nemo_automodel.components.models.deepseek_v4.optimized_kernels import dsv4_sinkhorn_normalize
+from nemo_automodel.components.models.deepseek_v41.aligned_ops import (
+    aligned_hc_combine,
+    aligned_hc_mix_stats,
+    aligned_hc_post,
+    aligned_hc_split_sinkhorn,
+)
 from nemo_automodel.components.models.deepseek_v41.config import DeepseekV41TextConfig
 
 
@@ -143,9 +149,10 @@ def compile_hc_cores() -> None:
 class DeepseekV41RMSNorm(nn.Module):
     """Normalize in FP32 and multiply the scale before casting the result."""
 
-    def __init__(self, dim: int, eps: float, dtype: torch.dtype) -> None:
+    def __init__(self, dim: int, eps: float, dtype: torch.dtype, aligned_mode: bool = False) -> None:
         super().__init__()
         self.eps = eps
+        self.aligned_mode = bool(aligned_mode)
         self.weight = nn.Parameter(torch.ones(dim, dtype=dtype))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -157,6 +164,11 @@ class DeepseekV41RMSNorm(nn.Module):
         Returns:
             Tensor of shape [..., hidden], with the input dtype.
         """
+        if self.aligned_mode:
+            # SGLang's batch-invariant RMSNorm (row-blocked FP32 reduction, same bits at any batch).
+            from nemo_automodel.components.models.deepseek_v41.aligned_ops import aligned_rms_norm
+
+            return aligned_rms_norm(hidden_states, self.weight, self.eps)
         return _rms_norm(hidden_states, self.weight, self.eps)
 
 
@@ -172,12 +184,19 @@ class DeepseekV41HyperConnection(nn.Module):
     """Predict one sublayer's residual mixing coefficients in FP32."""
 
     def __init__(
-        self, config: DeepseekV41TextConfig, *, sinkhorn_backend: Literal["torch", "tilelang"] = "torch"
+        self,
+        config: DeepseekV41TextConfig,
+        *,
+        sinkhorn_backend: Literal["torch", "tilelang"] = "torch",
+        aligned_mode: bool = False,
     ) -> None:
         super().__init__()
         if sinkhorn_backend not in ("torch", "tilelang"):
             raise ValueError("DeepSeek V4.1 mHC supports 'torch' or 'tilelang' Sinkhorn backends")
         self.sinkhorn_backend = sinkhorn_backend
+        # Option-B1: project from the BF16 input (no float cast before F.linear) and let SGLang's
+        # hc_split_sinkhorn kernel apply ``mixes * scale + base`` instead of ``addcmul``.
+        self.aligned_mode = bool(aligned_mode)
         self.streams = config.hc_mult
         self.iterations = config.hc_sinkhorn_iters
         self.eps = config.hc_eps
@@ -205,14 +224,20 @@ class DeepseekV41HyperConnection(nn.Module):
             Coefficients with pre/post tensors of shape [batch, sequence, streams]
             and comb of shape [batch, sequence, streams, streams]. All use FP32.
         """
+        if self.aligned_mode:
+            # SGLang's ``hc_mix_stats`` and ``hc_split_sinkhorn`` with differentiable VJPs.
+            mixes = aligned_hc_mix_stats(hidden_states, self.fn, self.norm_eps)
+            pre, post, comb = aligned_hc_split_sinkhorn(
+                mixes, self.scale, self.base, self.streams, self.iterations, self.eps
+            )
+            return DeepseekV41Mix(pre, post, comb)
         pre, post, comb_logits = _hc_project(
             hidden_states, self.fn, self.base, self.scale, self.streams, self.norm_eps, self.eps
         )
         comb = dsv4_sinkhorn_normalize(comb_logits, backend=self.sinkhorn_backend, repeat=self.iterations, eps=self.eps)
         return DeepseekV41Mix(pre, post, comb)
 
-    @staticmethod
-    def collapse(hidden_states: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
+    def collapse(self, hidden_states: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
         """Collapse streams using the preceding sublayer's coefficients.
 
         Args:
@@ -222,10 +247,20 @@ class DeepseekV41HyperConnection(nn.Module):
         Returns:
             Tensor of shape [batch, sequence, hidden], with the input dtype.
         """
+        if self.aligned_mode:
+            return aligned_hc_combine(hidden_states, pre_mix)
         return _hc_collapse(hidden_states, pre_mix)
 
     @staticmethod
-    def expand(output: torch.Tensor, residual: torch.Tensor, mix: DeepseekV41Mix) -> torch.Tensor:
+    def collapse_plain(hidden_states: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
+        """Released stream collapse for call sites without a hyper-connection (final head, DSpark stage).
+
+        Those sites carry no ``aligned_mode`` flag; the final collapse feeds the norm and lm_head on every
+        rank (including checkpoint owners), so it keeps the reference arithmetic.
+        """
+        return _hc_collapse(hidden_states, pre_mix)
+
+    def expand(self, output: torch.Tensor, residual: torch.Tensor, mix: DeepseekV41Mix) -> torch.Tensor:
         """Mix the sublayer output and residual in the source's coefficient orientation.
 
         Args:
@@ -237,4 +272,6 @@ class DeepseekV41HyperConnection(nn.Module):
         Returns:
             Tensor of shape [batch, sequence, streams, hidden], with output's dtype.
         """
+        if self.aligned_mode:
+            return aligned_hc_post(output, residual, mix.post, mix.comb)
         return _hc_expand(output, residual, mix.post, mix.comb)

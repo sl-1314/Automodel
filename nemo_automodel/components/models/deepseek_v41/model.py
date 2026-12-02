@@ -108,6 +108,7 @@ from nemo_automodel.components.models.deepseek_v41.vision import (
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.moe.layers import MoE
+from nemo_automodel.components.moe.router_replay import RouterReplay
 from nemo_automodel.shared.utils import dtype_from_str
 
 
@@ -132,6 +133,7 @@ class DeepseekV41Block(nn.Module):
         # As in DeepSeek-V4, BackendConfig.fake_balanced_gate keeps the
         # FakeBalancedGate that MoE built (benchmark forced balance).
         if not backend.fake_balanced_gate:
+            RouterReplay.unregister(getattr(self.ffn.gate, "router_replay", None))
             self.ffn.gate = DeepseekV4VisionGate(
                 DeepseekV4Config(vocab_size=config.vocab_size),
                 moe_config,
@@ -141,13 +143,18 @@ class DeepseekV41Block(nn.Module):
         norm = (
             partial(initialize_rms_norm_module, "te", device=self.attn.wq_a.weight.device)
             if backend.rms_norm == "te"
-            else DeepseekV41RMSNorm
+            else partial(DeepseekV41RMSNorm, aligned_mode=bool(getattr(backend, "aligned_mode", False)))
         )
         self.attn_norm = norm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype)
         self.ffn_norm = norm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype)
         sinkhorn_backend = "tilelang" if backend.attn in ("tilelang", "cudnn") else "torch"
-        self.attn_hc = DeepseekV41HyperConnection(config, sinkhorn_backend=sinkhorn_backend)
-        self.ffn_hc = DeepseekV41HyperConnection(config, sinkhorn_backend=sinkhorn_backend)
+        aligned_mode = bool(getattr(backend, "aligned_mode", False))
+        self.attn_hc = DeepseekV41HyperConnection(
+            config, sinkhorn_backend=sinkhorn_backend, aligned_mode=aligned_mode
+        )
+        self.ffn_hc = DeepseekV41HyperConnection(
+            config, sinkhorn_backend=sinkhorn_backend, aligned_mode=aligned_mode
+        )
         self.engram = (
             DeepseekV41Engram(config, layer_idx, backend, process_group=engram_process_group)
             if layer_idx in config.engram_layer_ids
@@ -296,9 +303,10 @@ class DeepseekV41Model(nn.Module):
         norm = (
             partial(initialize_rms_norm_module, "te", device=self.embed_tokens.weight.device)
             if backend.rms_norm == "te"
-            else DeepseekV41RMSNorm
+            else partial(DeepseekV41RMSNorm, aligned_mode=bool(getattr(backend, "aligned_mode", False)))
         )
         self.norm = norm(config.hidden_size, eps=config.rms_norm_eps, dtype=dtype)
+        self.aligned_mode = bool(getattr(backend, "aligned_mode", False))
 
         self.vision = None
         self.aligner = None
@@ -532,8 +540,23 @@ class DeepseekV41Model(nn.Module):
                 packed_seq_ids=packed_seq_ids,
                 inputs_validated=True,
             )
-        hidden_states = DeepseekV41HyperConnection.collapse(hidden_states, pre_mix)
+        if self.aligned_mode:
+            # SGLang ``hc_pre_from_prev_sublayer``: the head does NOT use its own ``hc_head_fn``;
+            # it collapses the last residual with the LAST sublayer's ``pre`` (``last_pre``, returned
+            # by the block loop as ``pre_mix``), exactly like a sublayer would.
+            from nemo_automodel.components.models.deepseek_v41.aligned_ops import aligned_hc_combine
+
+            hidden_states = aligned_hc_combine(hidden_states, pre_mix)
+        else:
+            hidden_states = DeepseekV41HyperConnection.collapse_plain(hidden_states, pre_mix)
         return self.norm(hidden_states), None if captured is None else tuple(captured)
+
+
+class _AlignedBF16Linear(nn.Linear):
+    """``nn.Linear`` keeping FP32 master storage while executing in BF16 under FSDP2 or single-GPU."""
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        return F.linear(input.to(torch.bfloat16), self.weight.to(torch.bfloat16), self.bias)
 
 
 class DeepseekV41ForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncMixin):
@@ -591,6 +614,7 @@ class DeepseekV41ForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncM
         moe_config: MoEConfig | None = None,
         backend: BackendConfig | None = None,
         *,
+        moe_overrides: dict | None = None,
         tokenizer: PreTrainedTokenizerFast | None = None,
         revision: str | None = None,
         engram_process_group: dist.ProcessGroup | None = None,
@@ -613,7 +637,9 @@ class DeepseekV41ForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncM
             engram_process_group = dist.group.WORLD
         if tokenizer is None and any(i < text.num_hidden_layers for i in text.engram_layer_ids):
             tokenizer = config.build_tokenizer(revision=revision)
-        moe_config = moe_config or MoEConfig(
+        if moe_config is not None and moe_overrides is not None:
+            raise ValueError("Cannot pass both moe_config and moe_overrides; use one or the other.")
+        moe_defaults = dict(
             dim=text.hidden_size,
             inter_dim=text.moe_intermediate_size,
             moe_inter_dim=text.moe_intermediate_size,
@@ -632,13 +658,20 @@ class DeepseekV41ForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncM
             force_e_score_correction_bias=True,
             swiglu_limit=text.swiglu_limit,
             dtype=dtype,
+            aligned_mode=bool(getattr(self.backend, "aligned_mode", False)),
         )
+        if moe_overrides:
+            moe_defaults.update(moe_overrides)
+        moe_config = moe_config or MoEConfig(**moe_defaults)
         self.model = DeepseekV41Model(
             config, self.backend, moe_config, tokenizer=tokenizer, engram_process_group=engram_process_group
         )
-        self.lm_head = initialize_linear_module(
-            self.backend.linear, text.hidden_size, text.vocab_size, bias=False, dtype=torch.float32
-        )
+        if getattr(self.backend, "aligned_mode", False) and self.backend.linear == "torch":
+            self.lm_head = _AlignedBF16Linear(text.hidden_size, text.vocab_size, bias=False, dtype=torch.float32)
+        else:
+            self.lm_head = initialize_linear_module(
+                self.backend.linear, text.hidden_size, text.vocab_size, bias=False, dtype=torch.float32
+            )
         self.moe_config = moe_config
         if self.backend.enable_hf_state_dict_adapter:
             self.state_dict_adapter = DeepseekV41StateDictAdapter(config, moe_config, self.backend, dtype=dtype)
@@ -833,9 +866,12 @@ class DeepseekV41ForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncM
         if layout is not None:
             hidden = layout.restore(hidden)
             captured = None if captured is None else tuple(layout.restore(values) for values in captured)
-        projected = compute_lm_head_logits(
-            self.lm_head, hidden, logits_to_keep, output_hidden_states=output_hidden_states
-        )
+        if getattr(self.backend, "aligned_mode", False):
+            projected = self._aligned_lm_head(hidden, logits_to_keep, output_hidden_states)
+        else:
+            projected = compute_lm_head_logits(
+                self.lm_head, hidden, logits_to_keep, output_hidden_states=output_hidden_states
+            )
         loss = None
         if labels is not None:
             if projected.logits is None or projected.logits.shape[:2] != labels.shape:
@@ -856,6 +892,33 @@ class DeepseekV41ForCausalLM(HFCheckpointingMixin, PreTrainedModel, MoEFSDPSyncM
             loss=loss,
             logits=projected.logits,
             hidden_states=captured if output_residual_streams else projected.hidden_states,
+        )
+
+    def _aligned_lm_head(
+        self, hidden: torch.Tensor, logits_to_keep: int | torch.Tensor, output_hidden_states: bool
+    ) -> CausalLMOutputWithPast:
+        """SGLang's head projection under Option-B1: BF16 rows through the BF16-cast head, FP32 logits.
+
+        SGLang computes ``F.linear(x_bf16, head_w_bf16).float()`` and the FP32 weight is only the
+        checkpoint's master copy. The release's own FP32 projection would round differently, so the
+        aligned path mirrors SGLang while keeping the module's FP32 parameter (gradients still flow).
+        """
+        return_lm_head_input = False
+        # ``logits_to_keep=0`` keeps EVERY row, matching ``compute_lm_head_logits``; only an
+        # integer other than 0 (or explicit indices) narrows the projection.
+        if logits_to_keep is not None and not (isinstance(logits_to_keep, int) and logits_to_keep == 0):
+            return_lm_head_input = True
+            slice_indices = slice(-logits_to_keep, None) if isinstance(logits_to_keep, int) else logits_to_keep
+            sliced = hidden[slice_indices, :] if hidden.dim() == 2 else hidden[:, slice_indices, :]
+        else:
+            sliced = hidden
+        # Call through ``self.lm_head`` so FSDP2 pre/post hooks unshard and reshard ``weight`` (and
+        # reduce-scatter grads in backward), while ``_AlignedBF16Linear`` casts the unsharded weight
+        # to BF16 even when ``lm_head_precision="float32"`` or running unsharded.
+        logits = self.lm_head(sliced.to(torch.bfloat16)).float()
+        return CausalLMOutputWithPast(
+            logits=logits,
+            hidden_states=hidden if (output_hidden_states or return_lm_head_input) else None,
         )
 
     @torch.no_grad()

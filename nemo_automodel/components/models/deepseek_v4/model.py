@@ -102,9 +102,11 @@ from nemo_automodel.components.models.deepseek_v4.vision import (
     DeepseekV4VisionAligner,
     DeepseekV4VisionTransformer,
 )
+from nemo_automodel.components.moe.aligned_ops import aligned_sqrtsoftplus_topk, sqrtsoftplus_activation
 from nemo_automodel.components.moe.config import MoEConfig
 from nemo_automodel.components.moe.fsdp_mixin import MoEFSDPSyncMixin
 from nemo_automodel.components.moe.layers import Gate, MoE
+from nemo_automodel.components.moe.router_replay import replay_selection
 from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 
 
@@ -520,6 +522,15 @@ class DeepseekV4VisionGate(Gate):
         super().__init__(moe_config, gate_precision=gate_precision)
         self.vocab_size = int(config.vocab_size)
         self.hash_routing = hash_routing
+        # ``BackendConfig.aligned_mode`` (Option-B1): selection and weights come
+        # from SGLang's ``moe_fused_gate`` (sqrtsoftplus via log1p, a per-token
+        # modality bias swap instead of vectorized dual ranking), and the
+        # returned weights stay unscaled so ``MoE`` applies ``route_scale`` after
+        # the routed combine. The hash layers (DeepSeek-V4) reproduce V4's
+        # open-coded log1p; V4.1 text layers use the log1p branch.
+        self.aligned_mode = bool(getattr(moe_config, "aligned_mode", False))
+        self.aligned_post_combine_scale = self.aligned_mode
+        self.sqrtsoftplus_log1p = not hash_routing
         # Selection biases do not participate in autograd (top-k indices are
         # discrete), matching Automodel's normal score-correction bias. Keep
         # this checkpoint tensor as an fp32 buffer so FSDP does not create a
@@ -564,6 +575,8 @@ class DeepseekV4VisionGate(Gate):
         """Select experts from router logits of layout ``[tokens, experts]``."""
         if self.score_func != "sqrtsoftplus":
             raise ValueError(f"DeepSeek-V4 Vision requires sqrtsoftplus routing, got {self.score_func}")
+        if self.aligned_mode:
+            return self._route_scores_aligned(scores)
 
         input_ids = self._pending_input_ids
         vision_token_types = self._pending_vision_token_types
@@ -603,12 +616,86 @@ class DeepseekV4VisionGate(Gate):
             selection_bias = torch.where(vision_mask.unsqueeze(-1), visual_bias, correction_bias)
             indices = (original_scores + selection_bias).topk(self.topk, dim=-1)[1]
 
+        indices = replay_selection(self.router_replay, indices)
         weights = original_scores.gather(1, indices.long())
         if self.norm_topk_prob and self.topk > 1:
             weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
             original_scores = original_scores / (original_scores.sum(dim=-1, keepdim=True) + 1e-20)
         weights = weights * self.route_scale
         return weights, indices, original_scores
+
+    def _route_scores_aligned(self, scores: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Route through SGLang's ``moe_fused_gate`` with a per-token modality bias.
+
+        The kernel ranks every token once with ``correction_bias`` and swaps in
+        ``bias_vl`` for the image tokens (``input_ids == 1`` after the modality
+        mask), which is the same selection the dual-ranking path above makes;
+        weights are returned unscaled (``MoE`` applies ``route_scale`` after the
+        combine). Top-k indices are discrete, so the vision bias needs no VJP.
+
+        Args:
+            scores: FP32 router logits of shape [tokens, experts].
+
+        Returns:
+            Unscaled top-k weights [tokens, topk], expert indices [tokens, topk]
+            and the renormalised full activation for auxiliary losses.
+        """
+        from nemo_automodel.components.moe.aligned_ops import aligned_sqrtsoftplus_topk
+
+        input_ids = self._pending_input_ids
+        vision_token_types = self._pending_vision_token_types
+        self._pending_input_ids = None
+        self._pending_vision_token_types = None
+
+        num_tokens = scores.shape[0]
+        if vision_token_types is not None:
+            vision_mask = vision_token_types.flatten() >= 0
+        elif input_ids is not None:
+            vision_mask = input_ids.flatten() >= self.vocab_size
+        else:
+            vision_mask = torch.zeros(num_tokens, dtype=torch.bool, device=scores.device)
+        if vision_mask.numel() != num_tokens:
+            raise ValueError(f"Routing metadata has {vision_mask.numel()} tokens but gate received {num_tokens}")
+
+        if not self.hash_routing:
+            weights, indices, _ = aligned_sqrtsoftplus_topk(
+                scores,
+                self._local_score_correction_bias(),
+                self.topk,
+                self.norm_topk_prob,
+                router_replay=self.router_replay,
+                sqrtsoftplus_log1p=self.sqrtsoftplus_log1p,
+                alt_bias=self._local_tensor(self.bias_vl),
+                alt_mask=vision_mask,
+            )
+            return weights.float(), indices, None
+
+        # Hash layers: text tokens take their experts from ``tid2eid``, so the
+        # kernel's selection only matters for image tokens; record it for the
+        # replay path, then gather both weight values from the same activation.
+        _, indices, _ = aligned_sqrtsoftplus_topk(
+            scores,
+            self._local_score_correction_bias(),
+            self.topk,
+            self.norm_topk_prob,
+            router_replay=self.router_replay,
+            sqrtsoftplus_log1p=self.sqrtsoftplus_log1p,
+            alt_bias=self._local_tensor(self.bias_vl),
+            alt_mask=vision_mask,
+        )
+        if input_ids is not None:
+            flat_ids = input_ids.flatten().to(device=scores.device, dtype=torch.long)
+            if flat_ids.numel() != num_tokens:
+                raise ValueError(f"input_ids has {flat_ids.numel()} tokens but gate received {num_tokens}")
+            safe_ids = torch.where(vision_mask, torch.zeros_like(flat_ids), flat_ids)
+            if ((safe_ids < 0) | (safe_ids >= self.vocab_size)).any():
+                raise ValueError("Text token IDs are outside the DeepSeek-V4 vocabulary")
+            indices = torch.where(vision_mask.unsqueeze(-1), indices, self.tid2eid[safe_ids].to(indices.dtype))
+        activated = sqrtsoftplus_activation(scores, self.sqrtsoftplus_log1p)
+        weights = activated.gather(1, indices.long())
+        if self.norm_topk_prob and self.topk > 1:
+            weights = weights / weights.sum(dim=-1, keepdim=True).clamp_min(1e-20)
+        return weights.float(), indices, None
 
     def init_dsv4_weights(self) -> None:
         """Initialize visual bias and a deterministic checkpoint-free hash map."""

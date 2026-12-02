@@ -72,6 +72,10 @@ class MoEConfig:
     # expert selection so RL training reuses the rollout's routing decisions. See
     # nemo_automodel.components.moe.router_replay.
     enable_routing_replay: bool = False
+    # SGLang Option-B1 aligned mode (mirrors BackendConfig.aligned_mode): routing
+    # and expert GEMMs run through SGLang's deterministic kernels, and gates that
+    # support it select with ``moe_fused_gate`` and leave ``route_scale`` to MoE.
+    aligned_mode: bool = False
 
     @property
     def expert_dim(self) -> int:

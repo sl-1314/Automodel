@@ -29,7 +29,10 @@ from nemo_automodel.shared.recompute_replay import RecomputeReplay, RecomputeRep
 
 try:
     from deep_ep import Buffer
-    from deep_ep.utils import EventHandle, EventOverlap
+    try:
+        from deep_ep.utils import EventHandle, EventOverlap
+    except ImportError:
+        from deep_ep import EventHandle, EventOverlap
 
     HAVE_DEEP_EP = True
 except ImportError:
@@ -437,7 +440,7 @@ class FusedDispatch(torch.autograd.Function):
         grad_x, grad_token_probs, after_event = buffer.combine(
             grad_output.contiguous(),
             handle,
-            topk_weights=grad_token_probs.float(),
+            topk_weights=grad_token_probs.float() if grad_token_probs is not None else None,
             previous_event=previous_event,
             async_finish=ctx.async_finish,
             allocate_on_comm_stream=ctx.allocate_on_comm_stream,

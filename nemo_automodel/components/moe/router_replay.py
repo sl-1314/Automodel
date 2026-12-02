@@ -189,6 +189,12 @@ class RouterReplay:
             inst.clear()
 
     @staticmethod
+    def unregister(inst: "RouterReplay | None") -> None:
+        """Remove a single instance from the registry (e.g., when replacing a Gate)."""
+        if inst is not None:
+            RouterReplay._registry = [r for r in RouterReplay._registry if r is not inst]
+
+    @staticmethod
     def clear_registry() -> None:
         """Forget every registered instance (use between independently built models)."""
         RouterReplay._registry.clear()

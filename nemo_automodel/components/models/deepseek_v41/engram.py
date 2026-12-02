@@ -33,6 +33,7 @@ from torch.utils._python_dispatch import _disable_current_modes
 from transformers import PreTrainedTokenizerFast
 
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
+from nemo_automodel.components.models.deepseek_v41.aligned_ops import aligned_engram_gate, aligned_engram_kv
 from nemo_automodel.components.models.qwen3_8_flash_next.engram import Qwen3_8_FlashNextEngramTableConfig
 from nemo_automodel.shared.import_utils import safe_import
 from nemo_automodel.shared.utils import dtype_from_str
@@ -335,6 +336,9 @@ class DeepseekV41Engram(nn.Module):
         self.hash_heads = (config.engram_max_ngram_size - 1) * config.engram_n_heads
         self.eps = config.rms_norm_eps
         self.initializer_range = config.initializer_range
+        # Option-B1 (BackendConfig.aligned_mode): wkv as SGLang's block-FP8
+        # projection and the released fused gate kernel.
+        self.aligned_mode = bool(getattr(backend, "aligned_mode", False))
         owner_size = 1 if process_group is None else dist.get_world_size(process_group)
         padded_rows = ((self.num_embeddings + owner_size - 1) // owner_size) * owner_size
         dtype = dtype_from_str(config.dtype, torch.bfloat16)
@@ -432,5 +436,20 @@ class DeepseekV41Engram(nn.Module):
         if token_mask is not None and (token_mask.shape != hidden_states.shape[:2] or token_mask.dtype != torch.bool):
             raise ValueError("Engram token_mask must be bool with shape [batch, sequence]")
         embeddings = self.embed(hash_ids).flatten(-2).to(hidden_states.dtype)
+        if self.aligned_mode:
+            # SGLang: wkv through [32, 32] block FP8, gate on the flat [T, hc, dim]
+            # streams (image rows keep their streams).
+            b, s, hc, d = hidden_states.shape
+            kv = aligned_engram_kv(self.wkv, embeddings).reshape(b * s, (hc + 1) * d)
+            flat_image_mask = None if token_mask is None else (~token_mask).reshape(-1)
+            out = aligned_engram_gate(
+                hidden_states.reshape(b * s, hc, d).to(torch.bfloat16),
+                kv,
+                self.q_weight,
+                self.k_weight,
+                self.eps,
+                image_mask=flat_image_mask,
+            )
+            return out.reshape(b, s, hc, d).to(hidden_states.dtype)
         key, value = self.wkv(embeddings).split((self.hc_mult * self.hidden_size, self.hidden_size), dim=-1)
         return _engram_gate(hidden_states, key, value, self.q_weight, self.k_weight, self.eps, token_mask)

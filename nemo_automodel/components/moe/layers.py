@@ -60,6 +60,7 @@ class MLP(nn.Module):
         activation: str = "swiglu",
         bias: bool = False,
         swiglu_limit: float = 0.0,
+        aligned_mode: bool = False,
     ):
         """
         Initializes the MLP layer.
@@ -82,6 +83,7 @@ class MLP(nn.Module):
         self.activation = activation
         self.is_gated = is_gated_activation(activation)
         self.swiglu_limit = float(swiglu_limit)
+        self.aligned_mode = bool(aligned_mode)
 
         self.up_proj = initialize_linear_module(
             linear_impl=backend, in_features=dim, out_features=inter_dim, bias=bias, dtype=dtype
@@ -107,6 +109,10 @@ class MLP(nn.Module):
         Returns:
             torch.Tensor: Output tensor after MLP computation.
         """
+        if getattr(self, "aligned_mode", False):
+            from nemo_automodel.components.moe.aligned_ops import aligned_mlp_forward
+
+            return aligned_mlp_forward(self, x)
         if not self.is_gated:
             return self.down_proj(F.relu(self.up_proj(x)).pow(2))
         if self.swiglu_limit > 0.0:
@@ -288,6 +294,8 @@ class Gate(nn.Module):
         self.aux_loss_coeff = config.aux_loss_coeff
         self.norm_topk_prob = config.norm_topk_prob
         self.gate_precision = gate_precision
+        self.aligned_mode = bool(getattr(config, "aligned_mode", False))
+        self.aligned_post_combine_scale = self.aligned_mode
         # Score arithmetic always has a concrete dtype: an explicit
         # gate_precision wins, otherwise fp32 (the shared default of both
         # score branches). gate_precision itself stays tri-state because
@@ -568,18 +576,23 @@ class Gate(nn.Module):
         """
         original_dtype = x.dtype
 
-        if self.gate_precision is not None:
-            x_compute = x.to(dtype=self.gate_precision)
-            weight = self.weight.to(dtype=self.gate_precision)
-            bias = self.bias.to(dtype=self.gate_precision) if self.bias is not None else None
-        else:
-            x_compute = x
-            weight = self.weight.to(dtype=x.dtype)
-            bias = self.bias.to(dtype=x.dtype) if self.bias is not None else None
+        if getattr(self, "aligned_mode", False):
+            from nemo_automodel.components.moe.aligned_ops import aligned_gate_linear
 
-        # Explicit gate precision must override an enclosing model autocast.
-        with torch.autocast(device_type=x.device.type, enabled=False):
-            scores = F.linear(x_compute, weight, bias=bias)
+            scores = aligned_gate_linear(x, self.weight, self.bias)
+        else:
+            if self.gate_precision is not None:
+                x_compute = x.to(dtype=self.gate_precision)
+                weight = self.weight.to(dtype=self.gate_precision)
+                bias = self.bias.to(dtype=self.gate_precision) if self.bias is not None else None
+            else:
+                x_compute = x
+                weight = self.weight.to(dtype=x.dtype)
+                bias = self.bias.to(dtype=x.dtype) if self.bias is not None else None
+
+            # Explicit gate precision must override an enclosing model autocast.
+            with torch.autocast(device_type=x.device.type, enabled=False):
+                scores = F.linear(x_compute, weight, bias=bias)
         if self.use_routing_core:
             weights, indices, original_scores = self.routing_core(scores, self)
         else:
@@ -804,6 +817,10 @@ class MoE(nn.Module):
         """
         super().__init__()
         self.backend = backend
+        # ``BackendConfig.aligned_mode``: the gate is expected to return SGLang's
+        # unscaled top-k weights and flag ``aligned_post_combine_scale``, so the
+        # ``route_scale`` multiply happens after the routed combine (see forward).
+        self.aligned_mode = bool(getattr(backend, "aligned_mode", False))
         self.dim = config.dim
         self.n_routed_experts = config.n_routed_experts
         self.n_activated_experts = config.n_activated_experts
@@ -859,6 +876,7 @@ class MoE(nn.Module):
                 activation=config.shared_expert_activation,
                 bias=config.expert_bias,
                 swiglu_limit=config.swiglu_limit,
+                aligned_mode=self.aligned_mode,
             )
             if config.shared_expert_gate:
                 self.shared_expert_gate = initialize_linear_module(
@@ -963,7 +981,13 @@ class MoE(nn.Module):
             # differs from the (param_dtype-cast) weight. Re-enter the compute dtype
             # of the latent input before the back-projection.
             y = self.fc2_latent_proj(y.to(x_latent.dtype))
-        if z is not None:
+        if self.aligned_mode and getattr(self.gate, "aligned_post_combine_scale", False):
+            scale = float(self.gate.route_scale)
+            if z is not None:
+                y = torch.add(z.to(y.dtype), y, alpha=scale)
+            else:
+                y = y * scale
+        elif z is not None:
             y = y + z
         return y.view(shape)
 

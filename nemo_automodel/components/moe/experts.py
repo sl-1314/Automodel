@@ -753,6 +753,9 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
                 uses torch._grouped_mm instead of per-expert loop.
         """
         super().__init__()
+        # ``BackendConfig.aligned_mode`` + ``MoEConfig.aligned_mode``: route the
+        # expert GEMMs through SGLang's DeepEP/DeepGEMM option-B1 kernels.
+        self.aligned_mode = bool(getattr(backend, "aligned_mode", False) and getattr(config, "aligned_mode", False))
         self.config = config
         self.n_routed_experts = config.n_routed_experts
         self.expert_bias = config.expert_bias
@@ -934,6 +937,19 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
             else None
         )
 
+        if self.aligned_mode:
+            return self._forward_aligned(
+                x,
+                token_mask,
+                weights,
+                indices,
+                gate_and_up_projs,
+                down_projs,
+                ep_mesh=ep_mesh,
+                ep_size=ep_size,
+                ep_rank=ep_rank,
+            )
+
         # EP variable-length all-gather
         if ep_size > 1:
             ep_group = ep_mesh.get_group()
@@ -989,6 +1005,64 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         if self.config.apply_router_weight_after_down:
             y = y.sum(dim=1)
         return y.to(input_dtype)
+
+    def _forward_aligned(
+        self,
+        x: torch.Tensor,
+        token_mask: torch.Tensor,
+        weights: torch.Tensor,
+        indices: torch.Tensor,
+        gate_and_up_projs: torch.Tensor,
+        down_projs: torch.Tensor,
+        *,
+        ep_mesh: DeviceMesh | None,
+        ep_size: int,
+        ep_rank: int,
+    ) -> torch.Tensor:
+        """Option-B1 routed forward: SGLang DeepEP/DeepGEMM experts over the EP group.
+
+        Every rank keeps its own tokens: when ``ep_size > 1`` the chunked DeepEP
+        low-latency dispatch/combine exchanges them inside SGLang, and the
+        routing weights stay local (the weights arrive already scaled by
+        ``route_scale`` from ``MoE``). Padded rows are skipped by the dispatch
+        itself, which matches SGLang's own handling of padding.
+
+        Args:
+            x: Local activations [local_tokens, hidden].
+            token_mask: Boolean [local_tokens]; False for padding.
+            weights: Routing weights [local_tokens, topk].
+            indices: Global expert IDs [local_tokens, topk].
+            gate_and_up_projs: Local experts [E_local, hidden, 2 * inter].
+            down_projs: Local experts [E_local, inter, hidden].
+            ep_mesh: EP mesh owning ``gate_and_up_projs``, or None on one rank.
+            ep_size: EP group size.
+            ep_rank: Rank inside the EP group.
+
+        Returns:
+            Tensor of shape [local_tokens, hidden] in the input dtype.
+        """
+        from nemo_automodel.components.moe.aligned_ops import aligned_routed_experts_forward
+
+        if self.expert_bias:
+            raise ValueError("aligned_mode=True uses SGLang's bias-free expert GEMM; expert_bias is unsupported")
+        n_local_experts = self.n_routed_experts // ep_size
+        ep_group = ep_mesh.get_group() if ep_mesh is not None and ep_size > 1 else None
+        ids = indices.to(torch.int64)
+        if not bool(token_mask.all()):
+            ids = ids.masked_fill(~token_mask.unsqueeze(-1), -1)
+        return aligned_routed_experts_forward(
+            x,
+            ids,
+            weights,
+            gate_and_up_projs,
+            down_projs,
+            ep_group=ep_group,
+            num_experts=self.n_routed_experts,
+            num_local_experts=n_local_experts,
+            intermediate_size=self.config.moe_inter_dim,
+            topk=weights.shape[1],
+            swiglu_limit=self.config.swiglu_limit,
+        ).to(x.dtype)
 
     def _forward_loop(
         self,
@@ -1491,6 +1565,9 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
         """
         super().__init__()
 
+        # Option-B1 experts keep their dispatch/combine inside SGLang; see
+        # ``GroupedExperts._forward_aligned``.
+        self.aligned_mode = bool(getattr(backend, "aligned_mode", False) and getattr(config, "aligned_mode", False))
         self.config = config
         # This module is always a native grouped-MM implementation. "torch_mm_mxfp8"
         # routes the grouped
@@ -1623,7 +1700,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             ep_group=ep_group,
             hidden_dim=self.config.expert_dim,
         )
-        if self.dispatcher_backend == "deepep":
+        if self.dispatcher_backend == "deepep" and not self.aligned_mode:
             self._init_deepep_buffer(ep_group)
 
     def _init_deepep_buffer(self, ep_group: dist.ProcessGroup) -> None:
@@ -1737,6 +1814,20 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
         assert self.n_routed_experts % self.ep_size == 0, (
             f"Number of experts must be divisible by ep_size (ep_size={self.ep_size})"
         )
+
+        if self.aligned_mode:
+            return GroupedExperts._forward_aligned(
+                self,
+                x,
+                token_mask,
+                weights,
+                indices,
+                self.gate_and_up_projs.to_local().to(x.dtype),
+                self.down_projs.to_local().to(x.dtype),
+                ep_mesh=self.gate_and_up_projs.device_mesh,
+                ep_size=self.ep_size,
+                ep_rank=self.ep_rank,
+            )
 
         permuted_local_hidden_states, tokens_per_expert, permuted_probs = self._dispatch_tokens(
             x, token_mask, weights, indices

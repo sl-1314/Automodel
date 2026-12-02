@@ -100,6 +100,45 @@ def aligned_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch
     return _AlignedRMSNormFn.apply(x, weight, float(eps))
 
 
+class _AlignedRMSNormFP32Fn(torch.autograd.Function):
+    """Forward: SGLang ``rmsnorm_fp32`` (single-block fp32 stats+mul). Backward: exact FP32 RMSNorm VJP."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+        from sglang.kernels.ops.layernorm.rmsnorm_fp32 import rmsnorm_fp32
+
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
+        w_c = weight.contiguous()
+        ctx.save_for_backward(x_2d, w_c)
+        ctx.orig_shape = orig_shape
+        ctx.x_dtype = x.dtype
+        ctx.w_dtype = weight.dtype
+        ctx.eps = float(eps)
+        if x_2d.shape[0] == 0:
+            return torch.empty_like(x)
+        if (
+            x_2d.is_cuda
+            and x_2d.dtype in (torch.bfloat16, torch.float32)
+            and w_c.dtype in (torch.bfloat16, torch.float32)
+        ):
+            out = rmsnorm_fp32(x_2d, w_c, ctx.eps)
+        else:
+            from sglang.srt.batch_invariant_ops import rms_norm_batch_invariant
+
+            out = rms_norm_batch_invariant(x_2d, w_c, ctx.eps)
+        return out.reshape(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        return _AlignedRMSNormFn.backward(ctx, grad_output)
+
+
+def aligned_rmsnorm_fp32(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """SGLang's ``rmsnorm_fp32`` (used by ``dsv41_sparse.RMSNorm``) with exact VJP."""
+    return _AlignedRMSNormFP32Fn.apply(x, weight, float(eps))
+
+
 class _AlignedEngramGateFn(torch.autograd.Function):
     """Forward: SGLang ``fused_engram_gate``. Backward: closed-form VJP of the released gate.
 
@@ -217,6 +256,173 @@ def aligned_engram_gate(
     return _AlignedEngramGateFn.apply(x, kv, q_weight, k_weight, float(eps), image_mask)
 
 
+_FREQS_CIS_CACHE: dict[tuple[int, int, float, float, float, float, torch.device], torch.Tensor] = {}
+
+
+def aligned_freqs_cis(
+    dim: int,
+    min_seqlen: int,
+    original_seq_len: int,
+    base: float,
+    factor: float,
+    beta_fast: float,
+    beta_slow: float,
+    device: torch.device,
+) -> torch.Tensor:
+    """Return SGLang's cached complex64 ``precompute_freqs_cis`` table on ``device``."""
+    from sglang.kernels.ops.attention.dsv4.rope import precompute_freqs_cis
+
+    key = (int(dim), int(original_seq_len), float(base), float(factor), float(beta_fast), float(beta_slow), device)
+    cached = _FREQS_CIS_CACHE.get(key)
+    if cached is not None and cached.shape[0] >= min_seqlen:
+        return cached
+    seqlen = max(65536, ((int(min_seqlen) + 1023) // 1024) * 1024)
+    with torch.device(device):
+        table = precompute_freqs_cis(dim, seqlen, original_seq_len, base, factor, beta_fast, beta_slow)
+        if table.device != device:
+            precompute_freqs_cis.cache_clear()
+            table = precompute_freqs_cis(dim, seqlen, original_seq_len, base, factor, beta_fast, beta_slow)
+    gpu_table = table.contiguous()
+    _FREQS_CIS_CACHE[key] = gpu_table
+    return gpu_table
+
+
+class _AlignedRopeFn(torch.autograd.Function):
+    """Forward: SGLang ``fused_rope_inplace`` on the last ``rotary_dim`` channels. Backward: FP32 VJP."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        values: torch.Tensor,
+        freqs_cis: torch.Tensor,
+        positions: torch.Tensor,
+        inverse: bool = False,
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.attention.dsv4.norm_rope import fused_rope_inplace
+
+        rotary_dim = freqs_cis.shape[-1] * 2
+        out = values.clone(memory_format=torch.contiguous_format)
+        pos_flat = positions.reshape(-1).to(torch.int64).contiguous()
+        ctx.save_for_backward(freqs_cis, pos_flat)
+        ctx.inverse = bool(inverse)
+        ctx.rotary_dim = rotary_dim
+        ctx.val_dtype = values.dtype
+        if out.numel() > 0:
+            if out.ndim == 3:
+                tail = out.view(-1, 1, out.shape[-1])[..., -rotary_dim:]
+            elif out.ndim == 4:
+                tail = out.view(-1, out.shape[-2], out.shape[-1])[..., -rotary_dim:]
+            else:
+                raise ValueError(f"aligned_rope expects 3D or 4D tensor, got {out.ndim}D")
+            fused_rope_inplace(tail, None, freqs_cis, positions=pos_flat, inverse=ctx.inverse)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None, None
+        freqs_cis, pos_flat = ctx.saved_tensors
+        if grad_output.numel() == 0:
+            return torch.empty_like(grad_output), None, None, None
+        rotary_dim = ctx.rotary_dim
+        freqs = freqs_cis[pos_flat]
+        if not ctx.inverse:
+            freqs = freqs.conj()
+        if grad_output.ndim == 4:
+            freqs = freqs.unsqueeze(1)
+        tail = grad_output[..., -rotary_dim:].float()
+        pairs_shape = (
+            (freqs.shape[0], rotary_dim // 2, 2)
+            if grad_output.ndim == 3
+            else (freqs.shape[0], grad_output.shape[-2], rotary_dim // 2, 2)
+        )
+        pairs = torch.view_as_complex(tail.reshape(pairs_shape).contiguous())
+        unrotated = torch.view_as_real(pairs * freqs).flatten(-2).to(ctx.val_dtype)
+        grad_in = grad_output.clone(memory_format=torch.contiguous_format)
+        grad_in[..., -rotary_dim:] = unrotated.reshape(grad_in[..., -rotary_dim:].shape)
+        return grad_in, None, None, None
+
+
+def aligned_rope(
+    values: torch.Tensor,
+    freqs_cis: torch.Tensor,
+    positions: torch.Tensor,
+    *,
+    inverse: bool = False,
+) -> torch.Tensor:
+    """Bit-exact SGLang ``fused_rope_inplace`` with differentiable FP32 VJP."""
+    return _AlignedRopeFn.apply(values, freqs_cis, positions, inverse)
+
+
+class _AlignedKVNormRopeFn(torch.autograd.Function):
+    """Forward: SGLang ``fused_norm_rope_inplace``. Backward: exact FP32 RMSNorm + inverse-RoPE VJP."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        freqs_cis: torch.Tensor,
+        positions: torch.Tensor,
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.attention.dsv4.norm_rope import fused_norm_rope_inplace
+
+        orig_shape = x.shape
+        d = orig_shape[-1]
+        x_2d = x.reshape(-1, d).to(torch.bfloat16).contiguous()
+        w_c = weight.to(torch.bfloat16).contiguous()
+        pos_flat = positions.reshape(-1).to(torch.int64).contiguous()
+        ctx.save_for_backward(x_2d, w_c, freqs_cis, pos_flat)
+        ctx.orig_shape = orig_shape
+        ctx.x_dtype = x.dtype
+        ctx.w_dtype = weight.dtype
+        ctx.eps = float(eps)
+        if x_2d.shape[0] == 0:
+            return torch.empty_like(x)
+        out = x_2d.clone()
+        fused_norm_rope_inplace(out, w_c, ctx.eps, freqs_cis, pos_flat)
+        return out.reshape(orig_shape).to(x.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        x_2d, w_c, freqs_cis, pos_flat = ctx.saved_tensors
+        if x_2d.shape[0] == 0:
+            grad_x = torch.zeros_like(x_2d).reshape(ctx.orig_shape).to(ctx.x_dtype) if ctx.needs_input_grad[0] else None
+            grad_w = torch.zeros_like(w_c).to(ctx.w_dtype) if ctx.needs_input_grad[1] else None
+            return grad_x, grad_w, None, None, None
+
+        rotary_dim = freqs_cis.shape[-1] * 2
+        g_norm = grad_output.reshape(-1, x_2d.shape[-1]).float().clone()
+        freqs = freqs_cis[pos_flat].conj()
+        pairs = torch.view_as_complex(g_norm[:, -rotary_dim:].unflatten(-1, (-1, 2)).contiguous())
+        g_norm[:, -rotary_dim:] = torch.view_as_real(pairs * freqs).flatten(-2)
+
+        x_f = x_2d.float()
+        w_f = w_c.float()
+        inv_rms = torch.rsqrt((x_f * x_f).mean(dim=-1, keepdim=True) + ctx.eps)
+        grad_x = None
+        if ctx.needs_input_grad[0]:
+            gw = g_norm * w_f
+            dot_mean = (gw * x_f).mean(dim=-1, keepdim=True)
+            grad_x = (inv_rms * (gw - x_f * (inv_rms * inv_rms) * dot_mean)).reshape(ctx.orig_shape).to(ctx.x_dtype)
+        grad_w = None
+        if ctx.needs_input_grad[1]:
+            grad_w = (g_norm * (x_f * inv_rms)).sum(dim=0).to(ctx.w_dtype)
+        return grad_x, grad_w, None, None, None
+
+
+def aligned_kv_norm_rope(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    freqs_cis: torch.Tensor,
+    positions: torch.Tensor,
+) -> torch.Tensor:
+    """Bit-exact SGLang ``fused_norm_rope_inplace`` with differentiable FP32 VJP."""
+    return _AlignedKVNormRopeFn.apply(x, weight, float(eps), freqs_cis, positions)
+
+
 class _AlignedRopeWoAFn(torch.autograd.Function):
     """Forward: SGLang inverse RoPE + BF16 grouped ``wo_a`` einsum.
 
@@ -228,7 +434,14 @@ class _AlignedRopeWoAFn(torch.autograd.Function):
 
     @staticmethod
     def forward(
-        ctx, x: torch.Tensor, angles: torch.Tensor, wo_a: torch.Tensor, groups: int, rope_pairs: int
+        ctx,
+        x: torch.Tensor,
+        angles: Optional[torch.Tensor],
+        wo_a: torch.Tensor,
+        groups: int,
+        rope_pairs: int,
+        freqs_cis: Optional[torch.Tensor] = None,
+        positions: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         from sglang.kernels.ops.attention.dsv4.norm_rope import fused_rope_inplace
 
@@ -245,12 +458,19 @@ class _AlignedRopeWoAFn(torch.autograd.Function):
             ctx.freqs = None
             return tokens.new_empty(*orig_shape[:2], groups * wo_a.shape[1])
 
-        angles_flat = angles.reshape(t, rope_pairs).float()
-        positions = torch.arange(t, device=x.device, dtype=torch.int64)
-        freqs = torch.polar(torch.ones_like(angles_flat), angles_flat)
-        fused_rope_inplace(
-            tokens[..., -2 * rope_pairs :], None, freqs, positions=positions, inverse=True
-        )
+        if freqs_cis is not None and positions is not None:
+            pos_flat = positions.reshape(-1).to(torch.int64).contiguous()
+            fused_rope_inplace(
+                tokens[..., -2 * rope_pairs :], None, freqs_cis, positions=pos_flat, inverse=True
+            )
+            freqs = freqs_cis[pos_flat]
+        else:
+            angles_flat = angles.reshape(t, rope_pairs).float()
+            pos_flat = torch.arange(t, device=x.device, dtype=torch.int64)
+            freqs = torch.polar(torch.ones_like(angles_flat), angles_flat)
+            fused_rope_inplace(
+                tokens[..., -2 * rope_pairs :], None, freqs, positions=pos_flat, inverse=True
+            )
         rotated = tokens.view(t, groups, -1)
         wo_a_bf16 = wo_a.to(torch.bfloat16)
         out = torch.einsum("tgd,grd->tgr", rotated, wo_a_bf16)
@@ -267,6 +487,8 @@ class _AlignedRopeWoAFn(torch.autograd.Function):
                 grad_output.new_empty(ctx.x_shape, dtype=ctx.x_dtype) if ctx.needs_input_grad[0] else None,
                 None,
                 torch.zeros_like(wo_a) if ctx.needs_input_grad[2] else None,
+                None,
+                None,
                 None,
                 None,
             )
@@ -287,16 +509,24 @@ class _AlignedRopeWoAFn(torch.autograd.Function):
             out_tokens = tokens.clone()
             out_tokens[..., -rotary_dim:] = unrotated_tail
             grad_x = out_tokens.reshape(ctx.x_shape).to(ctx.x_dtype)
-        return grad_x, None, grad_wo_a, None, None
+        return grad_x, None, grad_wo_a, None, None, None, None
 
 
 def aligned_output_projection(
-    x: torch.Tensor, angles: torch.Tensor, wo_a: torch.Tensor, wo_b: torch.Tensor, groups: int
+    x: torch.Tensor,
+    angles: Optional[torch.Tensor],
+    wo_a: torch.Tensor,
+    wo_b: torch.Tensor,
+    groups: int,
+    *,
+    freqs_cis: Optional[torch.Tensor] = None,
+    positions: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """SGLang's attention output projection for ``[batch, sequence, heads, head_dim]`` inputs."""
     from nemo_automodel.components.moe.aligned_ops import aligned_fp8_linear
 
-    wo_a_out = _AlignedRopeWoAFn.apply(x, angles, wo_a, groups, angles.shape[-1])
+    rope_pairs = freqs_cis.shape[-1] if freqs_cis is not None else angles.shape[-1]
+    wo_a_out = _AlignedRopeWoAFn.apply(x, angles, wo_a, groups, rope_pairs, freqs_cis, positions)
     return aligned_fp8_linear(wo_a_out, wo_b)
 
 
@@ -1150,7 +1380,388 @@ def aligned_sparse_attention(
 
 
 
+@functools.lru_cache(maxsize=16)
+def _c12_dummy_buffers(device_index: int, head_dim: int, rope_dim: int):
+    from sglang.kernels.ops.attention.dsv4.low_ratio_compress import KVLayout
+
+    device = torch.device("cuda", device_index)
+    k_cache = torch.zeros((1, KVLayout.V41.page_bytes(64)), dtype=torch.uint8, device=device)
+    freqs = torch.zeros((1, rope_dim), dtype=torch.float32, device=device)
+    kv_state = torch.zeros((2, 2 * head_dim), dtype=torch.float32, device=device)
+    empty_i32 = torch.empty((0,), dtype=torch.int32, device=device)
+    return k_cache, freqs, kv_state, empty_i32
+
+
+class _AlignedC1RMSNormFn(torch.autograd.Function):
+    """Forward: SGLang ``c1_decode_norm_rope_store`` pre-RoPE RMSNorm. Backward: exact FP32 RMSNorm VJP."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+        from sglang.kernels.ops.attention.dsv4.low_ratio_compress import KVLayout, c1_decode_norm_rope_store
+
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, orig_shape[-1]).contiguous()
+        w_c = weight.contiguous()
+        ctx.save_for_backward(x_2d, w_c)
+        ctx.orig_shape = orig_shape
+        ctx.x_dtype = x.dtype
+        ctx.w_dtype = weight.dtype
+        ctx.eps = float(eps)
+        n, d = x_2d.shape
+        if n == 0:
+            return torch.empty_like(x)
+        k_cache, freqs, _, _ = _c12_dummy_buffers(x_2d.device.index, d, 64)
+        pos = torch.zeros((n,), dtype=torch.int32, device=x_2d.device)
+        out_loc = torch.zeros((n,), dtype=torch.int64, device=x_2d.device)
+        out = c1_decode_norm_rope_store(
+            x_2d,
+            w_c,
+            pos,
+            out_loc,
+            ctx.eps,
+            freqs,
+            k_cache,
+            page_size=64,
+            layout=KVLayout.V41,
+        )
+        return out.reshape(orig_shape)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        return _AlignedRMSNormFn.backward(ctx, grad_output)
+
+
+def aligned_c1_rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """SGLang ``c1_decode_norm_rope_store`` RMSNorm (ratio-1 compressor) with exact VJP."""
+    if x.is_cuda and x.shape[-1] == 512 and x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16:
+        return _AlignedC1RMSNormFn.apply(x, weight, float(eps))
+    return aligned_rmsnorm_fp32(x, weight, float(eps))
+
+
+class _AlignedC2PoolRMSNormFn(torch.autograd.Function):
+    """Forward: SGLang ``c2_prefill_norm_rope_store`` pair-pool + RMSNorm. Backward: exact FP32 VJP."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        values: torch.Tensor,
+        scores: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        out_dtype: torch.dtype,
+    ) -> torch.Tensor:
+        from sglang.kernels.ops.attention.dsv4.low_ratio_compress import KVLayout, c2_prefill_norm_rope_store
+
+        b, length, d = values.shape
+        w_c = weight.contiguous()
+        ctx.save_for_backward(values, scores, w_c)
+        ctx.eps = float(eps)
+        ctx.out_dtype = out_dtype
+        ctx.v_dtype = values.dtype
+        ctx.s_dtype = scores.dtype
+        ctx.w_dtype = weight.dtype
+        if b == 0 or length == 0:
+            return values.new_empty((b, length // 2, d), dtype=out_dtype)
+        n = b * length
+        kv_fused = torch.cat((values, scores), dim=-1).reshape(n, 2 * d).float().contiguous()
+        k_cache, freqs, kv_state, empty_i32 = _c12_dummy_buffers(values.device.index, d, 64)
+        pos = (torch.arange(n, dtype=torch.int32, device=values.device) & 1).contiguous()
+        req = torch.zeros((n,), dtype=torch.int64, device=values.device)
+        raw_out_loc = torch.full((n,), 2, dtype=torch.int64, device=values.device)
+        out = c2_prefill_norm_rope_store(
+            kv_fused,
+            kv_state,
+            w_c,
+            pos,
+            req,
+            raw_out_loc,
+            ctx.eps,
+            freqs,
+            k_cache,
+            empty_i32,
+            empty_i32,
+            page_size=64,
+            ring_size=2,
+            layout=KVLayout.V41,
+        )
+        return out[1::2].reshape(b, length // 2, d).to(out_dtype)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        values, scores, w_c = ctx.saved_tensors
+        b, length, d = values.shape
+        if b == 0 or length == 0:
+            return (
+                torch.zeros_like(values) if ctx.needs_input_grad[0] else None,
+                torch.zeros_like(scores) if ctx.needs_input_grad[1] else None,
+                torch.zeros_like(w_c) if ctx.needs_input_grad[2] else None,
+                None,
+                None,
+            )
+        v2 = values.float().unflatten(1, (-1, 2))
+        s2 = scores.float().unflatten(1, (-1, 2))
+        v0, v1 = v2[:, :, 0], v2[:, :, 1]
+        delta = s2[:, :, 0] - s2[:, :, 1]
+        scale = torch.exp(-delta.abs())
+        w0 = torch.where(delta > 0, 1.0, scale)
+        w1 = torch.where(delta > 0, scale, 1.0)
+        denom = 1.0 + scale
+        p = w0 / denom
+        one_m_p = w1 / denom
+        pooled_f = (v0 * p + v1 * one_m_p).to(ctx.out_dtype).float()
+
+        w_f = w_c.float()
+        g_f = grad_output.float()
+        inv_rms = torch.rsqrt((pooled_f * pooled_f).mean(dim=-1, keepdim=True) + ctx.eps)
+        gw = g_f * w_f
+        dot_mean = (gw * pooled_f).mean(dim=-1, keepdim=True)
+        g_pooled = inv_rms * (gw - pooled_f * (inv_rms * inv_rms) * dot_mean)
+
+        grad_v = None
+        if ctx.needs_input_grad[0]:
+            grad_v = torch.stack((g_pooled * p, g_pooled * one_m_p), dim=2).flatten(1, 2).to(ctx.v_dtype)
+        grad_s = None
+        if ctx.needs_input_grad[1]:
+            d_delta = g_pooled * (v0 - v1) * (p * one_m_p)
+            grad_s = torch.stack((d_delta, -d_delta), dim=2).flatten(1, 2).to(ctx.s_dtype)
+        grad_w = None
+        if ctx.needs_input_grad[2]:
+            grad_w = (g_f * (pooled_f * inv_rms)).reshape(-1, d).sum(dim=0).to(ctx.w_dtype)
+        return grad_v, grad_s, grad_w, None, None
+
+
+def aligned_c2_pool_rmsnorm(
+    values: torch.Tensor,
+    scores: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """SGLang ``c2_prefill_norm_rope_store`` pair-pooling + RMSNorm (ratio-2 compressor) with exact VJP."""
+    if values.is_cuda and values.shape[-1] == 512 and weight.dtype == torch.bfloat16:
+        return _AlignedC2PoolRMSNormFn.apply(values, scores, weight, float(eps), out_dtype)
+    v2 = values.unflatten(1, (-1, 2))
+    s2 = scores.unflatten(1, (-1, 2))
+    delta = s2[:, :, 0] - s2[:, :, 1]
+    scale = torch.exp(-delta.abs())
+    w0 = torch.where(delta > 0, 1.0, scale)
+    w1 = torch.where(delta > 0, scale, 1.0)
+    pooled = ((v2[:, :, 0] * w0 + v2[:, :, 1] * w1) / (1.0 + scale)).to(out_dtype)
+    return aligned_rmsnorm_fp32(pooled, weight, float(eps))
+
+
+@torch.no_grad()
+def aligned_index_k_norm_rope_quant(
+    raw_k: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float,
+    freqs_cis: torch.Tensor,
+    position_ids: torch.Tensor,
+    *,
+    ratio: int,
+) -> torch.Tensor:
+    """SGLang ``index_k_norm_rope_pack_store`` + FP4 dequant (bit-exact frozen indexer keys)."""
+    from sglang.kernels.ops.attention.dsv4.fp4_indexer_rope import index_k_norm_rope_pack_store
+    from sglang.srt.layers.quantization.fp8 import DSV4_DEQUANT_FP4_TABLE
+
+    orig_shape = raw_k.shape
+    k_2d = raw_k.reshape(-1, orig_shape[-1]).contiguous()
+    n_k = k_2d.shape[0]
+    if n_k == 0:
+        return raw_k.new_empty(orig_shape)
+    page_size = 64
+    n_pages = (n_k + 1 + page_size - 1) // page_size
+    locs = torch.arange(1, n_k + 1, dtype=torch.int64, device=k_2d.device)
+    buf = torch.zeros((n_pages, page_size * 68), dtype=torch.uint8, device=k_2d.device)
+    freqs_ri = torch.view_as_real(freqs_cis.contiguous()).flatten(-2).contiguous()
+    pos_k = position_ids.reshape(-1).to(torch.int32).clamp(0, freqs_ri.shape[0] - 1).contiguous()
+    index_k_norm_rope_pack_store(
+        k_2d,
+        norm_weight.contiguous(),
+        float(eps),
+        freqs_ri,
+        pos_k,
+        locs,
+        buf,
+        ratio=int(ratio),
+    )
+    page = (locs // page_size).unsqueeze(-1)
+    off = locs % page_size
+    pcols = (off * 64).unsqueeze(-1) + torch.arange(64, device=buf.device)
+    scols = (page_size * 64 + off * 4).unsqueeze(-1) + torch.arange(4, device=buf.device)
+    u = buf[page, pcols].view(torch.uint8)
+    codes = torch.stack([u & 0x0F, (u >> 4) & 0x0F], dim=-1)
+    vals = DSV4_DEQUANT_FP4_TABLE.to(buf.device)[codes.long()].flatten(1)
+    exps = buf[page, scols].to(torch.int32) & 0xFF
+    scales = torch.exp2(exps.float() - 127).repeat_interleave(32, dim=-1)
+    return (vals * scales).to(raw_k.dtype).reshape(orig_shape)
+
+
+@torch.no_grad()
+def aligned_index_q_rope_quant(
+    queries: torch.Tensor,
+    freqs_cis: torch.Tensor,
+    position_ids: torch.Tensor,
+) -> torch.Tensor:
+    """SGLang ``rope_tail_fake_quant_fp4`` (bit-exact frozen indexer queries)."""
+    from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import rope_tail_fake_quant_fp4
+
+    b, s, h, d = queries.shape
+    if b * s == 0:
+        return queries.new_empty(queries.shape)
+    rope_dim = freqs_cis.shape[-1] * 2
+    q_flat = queries.reshape(b * s, h, d).contiguous()
+    pos_flat = position_ids.reshape(b * s).contiguous()
+    out = rope_tail_fake_quant_fp4(
+        q_flat,
+        freqs_cis,
+        rope_dim,
+        compressed_kv=False,
+        positions=pos_flat,
+    )
+    return out.reshape(b, s, h, d)
+
+
+@torch.no_grad()
+def aligned_indexer_select_queries(
+    queries: torch.Tensor,
+    keys: torch.Tensor,
+    weights: torch.Tensor,
+    positions: torch.Tensor,
+    sequence_ids: Optional[torch.Tensor],
+    *,
+    compression_ratio: int,
+    compressed_valid: Optional[torch.Tensor],
+    compressed_seq_ids: Optional[torch.Tensor],
+    topk: int,
+    is_candidate_source: bool,
+    uses_candidates: bool,
+    candidate_topk_blocks: int,
+    candidate_block_size: int,
+    prev_candidates: Optional[torch.Tensor],
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """SGLang-exact Hopper prefill indexer scoring, candidate blocks, and deterministic top-k."""
+    from sglang.kernels.ops.attention.dsv4.candidate_blocks import amax_topk_blocks
+    from sglang.kernels.ops.attention.dsv4.index_score_reduce import reduce_head_scores
+    from sglang.kernels.ops.attention.dsv4.topk import topk_transform_ragged_v2
+    from sglang.srt.layers.attention.dsv4.v41_indexer.scoring import align_scores_for_topk
+
+    batch, sequence = queries.shape[:2]
+    width = keys.shape[1]
+    indices = torch.full((batch, sequence, min(topk, width)), -1, dtype=torch.long, device=queries.device)
+    block_count = (width + candidate_block_size - 1) // candidate_block_size
+    candidates = (
+        torch.zeros(batch, sequence, block_count, dtype=torch.bool, device=queries.device)
+        if is_candidate_source
+        else prev_candidates
+    )
+    if uses_candidates and (candidates is None or candidates.shape != (batch, sequence, block_count)):
+        raise ValueError("A hierarchical Reindex layer requires candidates from its source layer")
+    if sequence_ids is not None and (compressed_seq_ids is None or compressed_valid is None):
+        raise ValueError("Packed CSA2 state requires compressed document IDs and validity")
+
+    num_heads = queries.shape[2]
+    for row in range(batch):
+        documents = [None] if sequence_ids is None else sequence_ids[row].unique().tolist()
+        for document in documents:
+            if document == 0:
+                continue
+            query_ids = (
+                torch.arange(sequence, device=queries.device)
+                if document is None
+                else torch.where(sequence_ids[row] == document)[0]
+            )
+            if document is None:
+                key_ids = (
+                    torch.where(compressed_valid[row])[0]
+                    if compressed_valid is not None
+                    else torch.arange(width, device=keys.device)
+                )
+            else:
+                key_ids = torch.where((compressed_seq_ids[row] == document) & compressed_valid[row])[0]
+            lc = int(key_ids.numel())
+            q_len = int(query_ids.numel())
+            if lc == 0 or q_len == 0:
+                continue
+
+            k_mat = keys[row, key_ids].contiguous()
+            if lc >= 1024:
+                sw = (lc + 63) // 64 * 64
+                if sw != lc:
+                    k_mat = F.pad(k_mat, (0, 0, 0, sw - lc))
+            # Match SGLang's _TORCH_SCORE_BUDGET_BYTES = 1 << 30 score chunking.
+            rows_per_chunk = max(1, (1 << 30) // (num_heads * k_mat.shape[0] * 2))
+            visible_all = (positions[row, query_ids] + 1) // compression_ratio
+            lens_all = torch.searchsorted(key_ids, visible_all, side="left")
+            j = torch.arange(lc, device=queries.device)
+            k_req = min(topk, lc)
+            num_doc_blocks = (lc + candidate_block_size - 1) // candidate_block_size
+
+            for start in range(0, q_len, rows_per_chunk):
+                end = min(q_len, start + rows_per_chunk)
+                q_chunk = query_ids[start:end]
+                q_c = queries[row, q_chunk]
+                w_c = weights[row, q_chunk]
+                lens_c = lens_all[start:end]
+                s = reduce_head_scores(torch.einsum("bhd,nd->bhn", q_c, k_mat), w_c)[:, :lc]
+                s = s.masked_fill(j[None, :] >= lens_c[:, None], -torch.inf)
+                scores_aligned = align_scores_for_topk(s)
+                lens32 = lens_c.to(torch.int32).contiguous()
+
+                if is_candidate_source:
+                    nblocks = (lens32 + candidate_block_size - 1) // candidate_block_size
+                    b_ids = amax_topk_blocks(
+                        scores_aligned,
+                        lens32,
+                        nblocks,
+                        candidate_topk_blocks,
+                        max_seq_len=lc,
+                        deterministic=True,
+                    )
+                    keep = torch.zeros(
+                        (end - start, num_doc_blocks + 1), dtype=torch.bool, device=queries.device
+                    )
+                    keep.scatter_(
+                        -1, b_ids.to(torch.int64).masked_fill(b_ids < 0, num_doc_blocks), True
+                    )
+                    candidates[row, q_chunk, :num_doc_blocks] = keep[:, :num_doc_blocks]
+                    scores_for_topk = scores_aligned
+                elif uses_candidates:
+                    aligned_w = scores_aligned.shape[1]
+                    mask = (
+                        candidates[row, q_chunk, :num_doc_blocks]
+                        .repeat_interleave(candidate_block_size, dim=-1)[:, :lc]
+                    )
+                    if aligned_w > lc:
+                        mask = F.pad(mask, (0, aligned_w - lc), value=False)
+                    scores_for_topk = scores_aligned.masked_fill(~mask, -torch.inf)
+                else:
+                    scores_for_topk = scores_aligned
+
+                zero_offsets = torch.zeros_like(lens32)
+                idx = torch.empty((end - start, topk), dtype=torch.int32, device=queries.device)
+                topk_transform_ragged_v2(
+                    scores_for_topk,
+                    lens32,
+                    out_offsets=zero_offsets,
+                    out_indices=idx,
+                    deterministic=True,
+                )
+                if uses_candidates:
+                    picked_scores = scores_for_topk.gather(1, idx.clamp_min(0).long())
+                    invalid = (idx < 0) | ~(picked_scores > -torch.inf)
+                    idx = idx.masked_fill(invalid, lc)
+                else:
+                    idx = idx.masked_fill(idx < 0, lc)
+                idx = idx.sort(dim=-1).values[:, :k_req]
+                reach = idx < lens_c[:, None]
+                indices[row, q_chunk, :k_req] = torch.where(reach, key_ids[idx.clamp_max(lc - 1)], -1)
+    return indices, candidates
+
+
 __all__ = [
+    "aligned_c1_rmsnorm",
+    "aligned_c2_pool_rmsnorm",
     "aligned_engram_gate",
     "aligned_engram_kv",
     "aligned_hc_combine",
@@ -1158,6 +1769,9 @@ __all__ = [
     "aligned_hc_mix_stats",
     "aligned_hc_post",
     "aligned_hc_split_sinkhorn",
+    "aligned_index_k_norm_rope_quant",
+    "aligned_index_q_rope_quant",
+    "aligned_indexer_select_queries",
     "aligned_linear_bf16_fp32",
     "aligned_mlp_forward",
     "aligned_output_projection",

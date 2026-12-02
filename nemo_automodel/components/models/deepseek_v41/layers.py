@@ -149,10 +149,18 @@ def compile_hc_cores() -> None:
 class DeepseekV41RMSNorm(nn.Module):
     """Normalize in FP32 and multiply the scale before casting the result."""
 
-    def __init__(self, dim: int, eps: float, dtype: torch.dtype, aligned_mode: bool = False) -> None:
+    def __init__(
+        self,
+        dim: int,
+        eps: float,
+        dtype: torch.dtype,
+        aligned_mode: bool = False,
+        use_rmsnorm_fp32: bool = False,
+    ) -> None:
         super().__init__()
         self.eps = eps
         self.aligned_mode = bool(aligned_mode)
+        self.use_rmsnorm_fp32 = bool(use_rmsnorm_fp32)
         self.weight = nn.Parameter(torch.ones(dim, dtype=dtype))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -165,6 +173,10 @@ class DeepseekV41RMSNorm(nn.Module):
             Tensor of shape [..., hidden], with the input dtype.
         """
         if self.aligned_mode:
+            if self.use_rmsnorm_fp32:
+                from nemo_automodel.components.models.deepseek_v41.aligned_ops import aligned_rmsnorm_fp32
+
+                return aligned_rmsnorm_fp32(hidden_states, self.weight, self.eps)
             # SGLang's batch-invariant RMSNorm (row-blocked FP32 reduction, same bits at any batch).
             from nemo_automodel.components.models.deepseek_v41.aligned_ops import aligned_rms_norm
 

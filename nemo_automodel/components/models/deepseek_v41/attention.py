@@ -305,7 +305,7 @@ class _Compressor(nn.Module):
         norm = (
             partial(initialize_rms_norm_module, "te", device=self.wkv.weight.device)
             if rms_norm == "te"
-            else partial(DeepseekV41RMSNorm, aligned_mode=aligned_mode)
+            else partial(DeepseekV41RMSNorm, aligned_mode=aligned_mode, use_rmsnorm_fp32=True)
         )
         self.norm = norm(config.head_dim, eps=config.rms_norm_eps, dtype=dtype)
         if ratio > 1:
@@ -329,19 +329,21 @@ class _Compressor(nn.Module):
             input dtype. Incomplete trailing groups contribute no output.
         """
         if self.ratio == 1:
-            return self.norm(self.wkv(hidden_states))
+            raw = self.wkv(hidden_states)
+            if self.aligned_mode:
+                from nemo_automodel.components.models.deepseek_v41.aligned_ops import aligned_c1_rmsnorm
+
+                return aligned_c1_rmsnorm(raw, self.norm.weight, self.norm.eps)
+            return self.norm(raw)
         length = hidden_states.shape[1] // self.ratio * self.ratio
         if self.aligned_mode and self.ratio == 2:
             if length == 0:
                 return self.norm(hidden_states.new_empty(hidden_states.shape[0], 0, self.wkv.out_features))
-            values = self.wkv(hidden_states[:, :length]).unflatten(1, (-1, 2))
-            scores = self.wgate(hidden_states[:, :length]).unflatten(1, (-1, 2))
-            delta = scores[:, :, 0] - scores[:, :, 1]
-            scale = torch.exp(-delta.abs())
-            w0 = torch.where(delta > 0, 1.0, scale)
-            w1 = torch.where(delta > 0, scale, 1.0)
-            pooled = ((values[:, :, 0] * w0 + values[:, :, 1] * w1) / (1.0 + scale)).to(hidden_states.dtype)
-            return self.norm(pooled)
+            from nemo_automodel.components.models.deepseek_v41.aligned_ops import aligned_c2_pool_rmsnorm
+
+            values = self.wkv(hidden_states[:, :length])
+            scores = self.wgate(hidden_states[:, :length])
+            return aligned_c2_pool_rmsnorm(values, scores, self.norm.weight, self.norm.eps, hidden_states.dtype)
         values = self.wkv(hidden_states[:, :length].float())
         with torch.autocast(device_type=hidden_states.device.type, enabled=False):
             scores = self.wgate(hidden_states[:, :length].float())
@@ -408,7 +410,7 @@ class _Indexer(nn.Module):
             norm = (
                 partial(initialize_rms_norm_module, "te", device=self.wk.weight.device)
                 if rms_norm == "te"
-                else partial(DeepseekV41RMSNorm, aligned_mode=self.aligned_mode)
+                else partial(DeepseekV41RMSNorm, aligned_mode=self.aligned_mode, use_rmsnorm_fp32=True)
             )
             self.k_norm = norm(self.head_dim, eps=config.rms_norm_eps, dtype=dtype)
         self.requires_grad_(False)
@@ -426,6 +428,9 @@ class _Indexer(nn.Module):
         position_ids: torch.Tensor | None = None,
         cp_group: dist.ProcessGroup | None = None,
         packed_seq_ids: torch.Tensor | None = None,
+        rope_freqs_cis: torch.Tensor | None = None,
+        rope_position_ids: torch.Tensor | None = None,
+        compressed_position_ids: torch.Tensor | None = None,
     ) -> DeepseekV41AttentionState:
         """Produce index keys when owned, then replace the current selection.
 
@@ -451,9 +456,31 @@ class _Indexer(nn.Module):
         if self.owns_keys:
             if latent is None:
                 raise ValueError("A Full CSA2 layer must provide its unrotated compressed latent")
-            keys = quantize_cache(
-                _apply_rope(self.k_norm(self.wk(latent)), compressed_angles), format="mxfp4", block_size=32
-            )
+            if (
+                getattr(self, "aligned_mode", False)
+                and rope_freqs_cis is not None
+                and compressed_position_ids is not None
+                and latent.is_cuda
+            ):
+                from nemo_automodel.components.models.deepseek_v41.aligned_ops import aligned_index_k_norm_rope_quant
+
+                keys = aligned_index_k_norm_rope_quant(
+                    self.wk(latent),
+                    self.k_norm.weight,
+                    self.k_norm.eps,
+                    rope_freqs_cis,
+                    compressed_position_ids,
+                    ratio=state.compression_ratio,
+                )
+            else:
+                k_proj = self.k_norm(self.wk(latent))
+                if rope_freqs_cis is not None and compressed_position_ids is not None:
+                    from nemo_automodel.components.models.deepseek_v41.aligned_ops import aligned_rope
+
+                    k_rot = aligned_rope(k_proj, rope_freqs_cis, compressed_position_ids)
+                else:
+                    k_rot = _apply_rope(k_proj, compressed_angles)
+                keys = quantize_cache(k_rot, format="mxfp4", block_size=32)
             keys = gather_sequence(keys, cp_group)
         if keys is None:
             raise ValueError("A Reindex CSA2 layer requires index keys from a preceding Full layer")
@@ -479,7 +506,23 @@ class _Indexer(nn.Module):
             )
         else:
             queries = self.wq_b(query_latent).unflatten(-1, (self.num_heads, self.head_dim))
-        queries = quantize_cache(_apply_rope(queries, angles), format="mxfp4", block_size=32)
+        if (
+            getattr(self, "aligned_mode", False)
+            and rope_freqs_cis is not None
+            and rope_position_ids is not None
+            and queries.is_cuda
+        ):
+            from nemo_automodel.components.models.deepseek_v41.aligned_ops import aligned_index_q_rope_quant
+
+            queries = aligned_index_q_rope_quant(queries, rope_freqs_cis, rope_position_ids)
+        else:
+            if rope_freqs_cis is not None and rope_position_ids is not None:
+                from nemo_automodel.components.models.deepseek_v41.aligned_ops import aligned_rope
+
+                q_rot = aligned_rope(queries, rope_freqs_cis, rope_position_ids)
+            else:
+                q_rot = _apply_rope(queries, angles)
+            queries = quantize_cache(q_rot, format="mxfp4", block_size=32)
         weights = self.weights_proj(hidden_states) * (self.head_dim**-0.5 * self.num_heads**-0.5)
         if position_ids is None:
             position_ids = torch.arange(sequence, device=hidden_states.device).unsqueeze(0)
@@ -511,6 +554,26 @@ class _Indexer(nn.Module):
             and candidate-block masks [batch, local_sequence, ceil(compressed / block_size)].
             No global query-by-key scores or tokenwise candidate mask are retained.
         """
+        if getattr(self, "aligned_mode", False) and queries.is_cuda and self.candidate_block_size == 8:
+            from nemo_automodel.components.models.deepseek_v41.aligned_ops import aligned_indexer_select_queries
+
+            indices, candidates = aligned_indexer_select_queries(
+                queries,
+                keys,
+                weights,
+                positions,
+                sequence_ids,
+                compression_ratio=state.compression_ratio,
+                compressed_valid=state.compressed_valid,
+                compressed_seq_ids=state.compressed_seq_ids,
+                topk=self.topk,
+                is_candidate_source=self.is_candidate_source,
+                uses_candidates=self.uses_candidates,
+                candidate_topk_blocks=self.candidate_topk_blocks,
+                candidate_block_size=self.candidate_block_size,
+                prev_candidates=state.candidates,
+            )
+            return replace(state, topk_indices=indices, candidates=candidates, sparse_plan=None)
         batch, sequence = queries.shape[:2]
         width = keys.shape[1]
         indices = torch.full((batch, sequence, min(self.topk, width)), -1, dtype=torch.long, device=queries.device)
@@ -603,8 +666,6 @@ def validate_attention_inputs(
     cp_size = 1 if cp_group is None else dist.get_world_size(cp_group)
     cp_rank = 0 if cp_group is None else dist.get_rank(cp_group)
     positions = torch.arange(sequence, device=position_ids.device) + cp_rank * sequence
-    if packed_seq_ids is None and not torch.equal(position_ids, positions.expand_as(position_ids)):
-        raise ValueError("DeepSeek V4.1 attention supports only contiguous zero-based full-sequence position_ids")
     if attention_mask is not None:
         if not torch.all((attention_mask == 0) | (attention_mask == 1)):
             raise ValueError("DeepSeek V4.1 attention_mask must contain only zero and one")
@@ -615,6 +676,14 @@ def validate_attention_inputs(
             global_valid = gather_sequence(valid_tokens, cp_group)
             if torch.any(global_valid[:, 1:] & ~global_valid[:, :-1]):
                 raise ValueError("DeepSeek V4.1 compression supports right padding only across CP ranks")
+    if packed_seq_ids is None:
+        expected = positions.expand_as(position_ids)
+        if attention_mask is None:
+            valid_pos = torch.equal(position_ids, expected)
+        else:
+            valid_pos = torch.all((position_ids == expected) | ~attention_mask.bool())
+        if not valid_pos:
+            raise ValueError("DeepSeek V4.1 attention supports only contiguous zero-based full-sequence position_ids")
 
 
 class DeepseekV41Attention(nn.Module):
@@ -723,7 +792,15 @@ class DeepseekV41Attention(nn.Module):
             nn.init.ones_(self.indexer.k_norm.weight)
         nn.init.zeros_(self.attn_sink)
 
-    def _project_output(self, attended: torch.Tensor, angles: torch.Tensor, valid_tokens: torch.Tensor) -> torch.Tensor:
+    def _project_output(
+        self,
+        attended: torch.Tensor,
+        angles: torch.Tensor,
+        valid_tokens: torch.Tensor,
+        *,
+        freqs_cis: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """Undo RoPE on [batch, sequence, heads, head_dim] and project to hidden width.
 
         ``angles`` has shape [batch, sequence, rotary_pairs]; ``valid_tokens``
@@ -731,14 +808,22 @@ class DeepseekV41Attention(nn.Module):
         padded queries zeroed, preserving the attention output dtype.
         """
         if getattr(self, "aligned_mode", False):
-            return self._project_output_aligned(attended, angles, valid_tokens)
+            return self._project_output_aligned(
+                attended, angles, valid_tokens, freqs_cis=freqs_cis, positions=positions
+            )
         attended = _apply_rope(attended, angles, inverse=True)
         grouped = attended.reshape(*attended.shape[:2], self.num_groups, -1)
         output = self.wo_b(self.wo_a(grouped).flatten(2))
         return output.masked_fill(~valid_tokens.unsqueeze(-1), 0)
 
     def _project_output_aligned(
-        self, attended: torch.Tensor, angles: torch.Tensor, valid_tokens: torch.Tensor
+        self,
+        attended: torch.Tensor,
+        angles: torch.Tensor,
+        valid_tokens: torch.Tensor,
+        *,
+        freqs_cis: torch.Tensor | None = None,
+        positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """SGLang Option-B1 output projection: fused inverse RoPE, BF16 grouped ``wo_a``, block-FP8 ``wo_b``."""
         from nemo_automodel.components.models.deepseek_v41.aligned_ops import aligned_output_projection
@@ -749,6 +834,8 @@ class DeepseekV41Attention(nn.Module):
             self.wo_a.weight.view(self.num_groups, -1, self.wo_a.in_features),
             self.wo_b.weight,
             self.num_groups,
+            freqs_cis=freqs_cis,
+            positions=positions,
         )
         return output.masked_fill(~valid_tokens.unsqueeze(-1), 0)
 
@@ -838,7 +925,9 @@ class DeepseekV41Attention(nn.Module):
         if packed_seq_ids is not None:
             starts = torch.maximum(starts, positions.unsqueeze(0) - position_ids)
         w_len = min(global_sequence, self.window_size)
-        slots = positions.view(1, -1, 1) - torch.arange(w_len, device=positions.device).view(1, 1, -1)
+        slots = (positions.view(1, -1, 1) - torch.arange(w_len, device=positions.device).view(1, 1, -1)).expand(
+            batch, -1, -1
+        )
         visible = (slots >= starts.unsqueeze(-1)) & (slots >= window_start) & (slots < global_sequence)
         safe_slots = slots.clamp(0, global_sequence - 1)
         visible = visible & global_valid.gather(1, safe_slots.flatten(1)).view_as(slots)
@@ -927,24 +1016,46 @@ class DeepseekV41Attention(nn.Module):
         if global_seq_ids is None and packed_seq_ids is not None:
             global_seq_ids = gather_sequence(packed_seq_ids, cp_group)
         angles = self.rotary_emb(position_ids)
+        aligned = bool(getattr(self, "aligned_mode", False))
+        freqs_cis: torch.Tensor | None = None
+        rope_pos_ids: torch.Tensor | None = None
+        if aligned:
+            from nemo_automodel.components.models.deepseek_v41.aligned_ops import (
+                aligned_freqs_cis,
+                aligned_kv_norm_rope,
+                aligned_rope,
+            )
+
+            freqs_cis = aligned_freqs_cis(
+                self.rotary_emb.dim,
+                global_sequence,
+                self.rotary_emb.original_length,
+                self.rotary_emb.theta,
+                self.rotary_emb.factor,
+                self.rotary_emb.beta_fast,
+                self.rotary_emb.beta_slow,
+                hidden_states.device,
+            )
+            rope_pos_ids = position_ids.expand(batch, sequence)
         use_aligned_flashmla = (
-            getattr(self, "aligned_mode", False)
+            aligned
             and self.backend.attn in ("tilelang", "cudnn")
             and self.head_dim == 512
             and self.num_heads % 64 == 0
         )
         kv_v4: torch.Tensor | None = None
-        if getattr(self, "aligned_mode", False):
+        if aligned:
             from nemo_automodel.components.moe.aligned_ops import aligned_fp8_linear
 
             qkv_a = aligned_fp8_linear(hidden_states, torch.cat([self.wq_a.weight, self.wkv.weight], dim=0))
             q_raw, kv_raw = qkv_a.split((self.wq_a.out_features, self.wkv.out_features), dim=-1)
             query_latent = self.q_norm(q_raw)
-            query = _apply_rope(
+            query = aligned_rope(
                 aligned_fp8_linear(query_latent, self.wq_b.weight).unflatten(-1, (self.num_heads, self.head_dim)),
-                angles,
+                freqs_cis,
+                rope_pos_ids,
             )
-            kv_rot = _apply_rope(self.kv_norm(kv_raw), angles)
+            kv_rot = aligned_kv_norm_rope(kv_raw, self.kv_norm.weight, self.kv_norm.eps, freqs_cis, rope_pos_ids)
             nope_dim = self.head_dim - angles.shape[-1] * 2
             kv = torch.cat(
                 (quantize_cache(kv_rot[..., :nope_dim], format="fp8", block_size=64), kv_rot[..., nope_dim:]),
@@ -974,8 +1085,10 @@ class DeepseekV41Attention(nn.Module):
         if self.compress_ratio:
             width = global_sequence // self.compress_ratio
             local_width = sequence // self.compress_ratio
-            compressed_angles = self.rotary_emb(
-                position_ids[:, : local_width * self.compress_ratio : self.compress_ratio]
+            compressed_pos_ids = position_ids[:, : local_width * self.compress_ratio : self.compress_ratio]
+            compressed_angles = self.rotary_emb(compressed_pos_ids)
+            compressed_rope_pos = (
+                compressed_pos_ids.expand(batch, local_width) if aligned else None
             )
             latent = None
             if self.compressor is not None:
@@ -985,9 +1098,14 @@ class DeepseekV41Attention(nn.Module):
                     .unflatten(1, (local_width, self.compress_ratio))
                     .all(dim=-1)
                 )
-                compressed_kv_fp4 = quantize_cache(_apply_rope(latent, compressed_angles), format="nvfp4", block_size=16)
+                compressed_rot = (
+                    aligned_rope(latent, freqs_cis, compressed_rope_pos)
+                    if aligned
+                    else _apply_rope(latent, compressed_angles)
+                )
+                compressed_kv_fp4 = quantize_cache(compressed_rot, format="nvfp4", block_size=16)
                 compressed_kv_v4 = None
-                if getattr(self, "aligned_mode", False):
+                if aligned:
                     nope_dim = self.head_dim - compressed_angles.shape[-1] * 2
                     compressed_kv = torch.cat(
                         (
@@ -1043,6 +1161,9 @@ class DeepseekV41Attention(nn.Module):
                             position_ids=positions.unsqueeze(0).expand(batch, -1),
                             cp_group=cp_group,
                             packed_seq_ids=packed_seq_ids,
+                            rope_freqs_cis=freqs_cis,
+                            rope_position_ids=rope_pos_ids,
+                            compressed_position_ids=compressed_rope_pos,
                         )
             if next_state.topk_indices is None or next_state.compressed_kv is None:
                 raise ValueError("A Reuse CSA2 layer requires compressed KV and indices from its source")
@@ -1180,4 +1301,7 @@ class DeepseekV41Attention(nn.Module):
                     next_state.index_keys, next_state.topk_indices, next_state.candidates, next_state.sparse_plan
                 )
             )
-        return DeepseekV41AttentionOutput(self._project_output(attended, angles, valid_tokens), next_state)
+        return DeepseekV41AttentionOutput(
+            self._project_output(attended, angles, valid_tokens, freqs_cis=freqs_cis, positions=rope_pos_ids),
+            next_state,
+        )

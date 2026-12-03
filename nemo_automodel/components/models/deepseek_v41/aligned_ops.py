@@ -446,7 +446,11 @@ class _AlignedRopeWoAFn(torch.autograd.Function):
         from sglang.kernels.ops.attention.dsv4.norm_rope import fused_rope_inplace
 
         orig_shape = x.shape
-        tokens = x.reshape(-1, orig_shape[-2], orig_shape[-1]).to(torch.bfloat16).contiguous()
+        tokens = (
+            x.reshape(-1, orig_shape[-2], orig_shape[-1])
+            .to(torch.bfloat16)
+            .clone(memory_format=torch.contiguous_format)
+        )
         t = tokens.shape[0]
         ctx.x_shape = orig_shape
         ctx.x_dtype = x.dtype

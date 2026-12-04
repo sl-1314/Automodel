@@ -764,11 +764,12 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             because the model consumes their local shards directly.
         """
         parameters: set[nn.Parameter] = set()
+        owner_mesh = fsdp_mesh._flatten() if fsdp_mesh.ndim > 1 else fsdp_mesh
         for layer in self.model.language_model.layers.values():
             if layer.ple is None:
                 continue
             table = layer.ple.ple_embedding.ngram_embedding
-            parameter = table.parallelize_weight(fsdp_mesh)
+            parameter = table.parallelize_weight(owner_mesh)
             if id(parameter) not in {id(registered) for registered in self.parameters()}:
                 raise RuntimeError("The parallelized Engram DTensor is not registered on the Qwen3.8-Flash-Next model")
             parameters.add(parameter)

@@ -400,6 +400,12 @@ class ModelParallelizer:
                     except Exception as e:
                         logger.warning(f"Could not enable symmetric memory for TP group: {e}")
 
+        cp_enabled = "cp" in device_mesh.mesh_dim_names and device_mesh["cp"].size() > 1
+        if cp_enabled and getattr(model, "_owns_cp_attention", False):
+            from nemo_automodel.components.moe.parallelizer import apply_cp
+
+            apply_cp(model, device_mesh["cp"])
+
         # Apply activation checkpointing to transformer blocks if requested
         if activation_checkpointing:
             _has_kv_sharing = detect_kv_sharing_and_maybe_disable_cache(model)
@@ -471,6 +477,9 @@ class ModelParallelizer:
         _patch_fsdp_accumulated_grad_guard()
 
         ignored_multimodal_params: set[nn.Parameter] = set()
+        prepare_model_owned_dtensors = getattr(model, "_nemo_prepare_model_owned_dtensors", None)
+        if prepare_model_owned_dtensors is not None:
+            ignored_multimodal_params.update(prepare_model_owned_dtensors(dp_mesh))
 
         # Wrapping distinct modules separately replaces their shared Parameter
         # and breaks the tie. Reject this layout before recursive sharding.
@@ -490,6 +499,7 @@ class ModelParallelizer:
                     )
 
         # Find transformer layers and apply parallelisms
+        fp32_compute_module_names = tuple(getattr(model, "_keep_in_fp32_modules_strict", None) or ())
         self._apply_fsdp_sharding(
             model,
             dp_mesh,
@@ -501,6 +511,7 @@ class ModelParallelizer:
             reshard_after_forward,
             frozen_multimodal_sharding=frozen_multimodal_sharding,
             ignored_multimodal_params=ignored_multimodal_params,
+            fp32_compute_module_names=fp32_compute_module_names,
         )
 
         input_embedding_reshard_after_forward = (
@@ -550,6 +561,7 @@ class ModelParallelizer:
         reshard_after_forward: bool | None = None,
         frozen_multimodal_sharding: FrozenMultimodalSharding = "root",
         ignored_multimodal_params: set[nn.Parameter] | None = None,
+        fp32_compute_module_names: Tuple[str, ...] = (),
     ) -> None:
         """Wrap the model's submodules into FSDP2 units.
 
@@ -570,6 +582,7 @@ class ModelParallelizer:
             model_parallelizer=self,
             frozen_multimodal_sharding=frozen_multimodal_sharding,
             ignored_multimodal_params=ignored_multimodal_params,
+            fp32_compute_module_names=fp32_compute_module_names,
         )
 
 
@@ -696,6 +709,7 @@ def apply_fsdp2_sharding_recursively(
     model_parallelizer: ModelParallelizer | None = None,
     frozen_multimodal_sharding: FrozenMultimodalSharding = "root",
     ignored_multimodal_params: set[nn.Parameter] | None = None,
+    fp32_compute_module_names: Tuple[str, ...] = (),
 ) -> None:
     """
     Recursively apply FSDP2 sharding to modules, with optimizations for ModuleList.
@@ -762,6 +776,7 @@ def apply_fsdp2_sharding_recursively(
                 model_parallelizer=model_parallelizer,
                 frozen_multimodal_sharding=frozen_multimodal_sharding,
                 ignored_multimodal_params=ignored_multimodal_params,
+                fp32_compute_module_names=fp32_compute_module_names,
             )
 
         for enum_id, (layer_key, child_module) in enumerate(flat_layer_items):
@@ -773,13 +788,28 @@ def apply_fsdp2_sharding_recursively(
                 layer_reshard_after_forward = False
             else:
                 layer_reshard_after_forward = enum_id < len(flat_layer_items) - 1
-            shard_module(
-                child_module,
-                mesh=mesh,
-                mp_policy=mp_policy,
-                reshard_after_forward=layer_reshard_after_forward,
-                offload_policy=offload_policy,
+            layer_ignored = (
+                ignored_params_for_root(child_module, ignored_multimodal_params) if ignored_multimodal_params else None
             )
+            if fp32_compute_module_names or layer_ignored is not None:
+                parallelizer_utils.fully_shard_by_dtype(
+                    child_module,
+                    mesh=mesh,
+                    mp_policy=mp_policy,
+                    offload_policy=offload_policy,
+                    fp32_compute_module_names=fp32_compute_module_names,
+                    reshard_after_forward=layer_reshard_after_forward,
+                    ignored_params=layer_ignored,
+                    model_parallelizer=model_parallelizer,
+                )
+            else:
+                shard_module(
+                    child_module,
+                    mesh=mesh,
+                    mp_policy=mp_policy,
+                    reshard_after_forward=layer_reshard_after_forward,
+                    offload_policy=offload_policy,
+                )
             module[layer_key] = child_module
 
         # Set up explicit forward/backward prefetch chains when layers are being resharded.
@@ -828,6 +858,7 @@ def apply_fsdp2_sharding_recursively(
                 model_parallelizer=model_parallelizer,
                 frozen_multimodal_sharding=frozen_multimodal_sharding,
                 ignored_multimodal_params=ignored_multimodal_params,
+                fp32_compute_module_names=fp32_compute_module_names,
             )
 
 

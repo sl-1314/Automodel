@@ -1234,8 +1234,10 @@ def apply_fsdp(
 
 def apply_cp(model: torch.nn.Module, cp_mesh: DeviceMesh, cp_comm_type: str = "p2p"):
     """Configure context parallelism for attention and MoE layers."""
-
-    from transformer_engine.pytorch.attention import DotProductAttention
+    try:
+        from transformer_engine.pytorch.attention import DotProductAttention
+    except ImportError:
+        DotProductAttention = None
 
     if hasattr(model, "model") and model.model is not None:
         _model = model.model
@@ -1269,7 +1271,7 @@ def apply_cp(model: torch.nn.Module, cp_mesh: DeviceMesh, cp_comm_type: str = "p
         if layer_type in ("full_attention", "sliding_attention"):
             self_attn = block.self_attn
             attn_module = getattr(self_attn, "attn_module", None)
-            if isinstance(attn_module, DotProductAttention):
+            if DotProductAttention is not None and isinstance(attn_module, DotProductAttention):
                 attn_cp_comm_type = "all_gather" if layer_type == "sliding_attention" else cp_comm_type
                 attn_module.set_context_parallel_group(
                     cp_mesh.get_group(),

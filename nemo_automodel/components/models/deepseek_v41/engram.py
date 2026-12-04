@@ -358,6 +358,10 @@ class DeepseekV41Engram(nn.Module):
         )
         self.q_weight = nn.Parameter(torch.ones(self.hc_mult, self.hidden_size, dtype=dtype))
         self.k_weight = nn.Parameter(torch.ones(self.hc_mult, self.hidden_size, dtype=dtype))
+        if self.aligned_mode:
+            # C0/C8 contract: static Engram hash tables stay frozen in RL aligned_mode
+            # and are excluded from optimizer states and online weight sync.
+            self.embed.weight.requires_grad_(False)
         self.init_weights()
 
     @torch.no_grad()

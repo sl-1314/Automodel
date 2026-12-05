@@ -136,8 +136,15 @@ class DeepseekV4VisionAttention(nn.Module):
             raise ValueError("patch_lengths must partition all patches into nonempty images")
         # No padded image batch or quadratic block mask. Every image retains
         # its original bidirectional SDPA; FSDP-owned projections run once.
+        # Unsqueeze to 4D [1, heads, seq, head_dim] so Flash/MemEfficient SDPA
+        # kernels remain available when CP disables SDPBackend.MATH.
         outputs = [
-            F.scaled_dot_product_attention(qi.transpose(0, 1), ki.transpose(0, 1), vi.transpose(0, 1))
+            F.scaled_dot_product_attention(
+                qi.transpose(0, 1).unsqueeze(0),
+                ki.transpose(0, 1).unsqueeze(0),
+                vi.transpose(0, 1).unsqueeze(0),
+            )
+            .squeeze(0)
             .transpose(0, 1)
             .reshape(length, -1)
             for qi, ki, vi, length in zip(

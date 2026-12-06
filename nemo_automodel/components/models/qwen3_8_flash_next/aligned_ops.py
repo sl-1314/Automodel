@@ -970,6 +970,9 @@ class _AlignedSparseGQAFn(torch.autograd.Function):
                 out = _sparse_gqa_fwd_interface_triton(q_c, k_c, v_c, max_q, idx_c, cu_q, scale)
             else:
                 out = _sparse_gqa_fwd_interface_triton_ck(q_c, k_c, v_c, idx_c, cu_q, cu_k, kv_lens, scale, max_q=max_q)
+        has_valid = (idx_c >= 0).any(dim=-1)
+        if not bool(has_valid.all()):
+            out = torch.where(has_valid[:, None, None], out, 0.0)
         ctx.save_for_backward(q_c, k_c, v_c, out, idx_c, cu_q, cu_k)
         ctx.scale = scale
         return out

@@ -1106,11 +1106,16 @@ class Qwen3_8_FlashNextQSAAttention(Qwen3NextAttention):
                 kv_lens = torch.full((batch_size,), cp_context.local_sequence_end, dtype=torch.int32, device=device)
             max_q = sequence_length
 
+        local_indices = selected_token_ids.reshape(T, -1)
+        if packed_cu_seqlens is not None and cp_context is None:
+            seg_offsets = torch.repeat_interleave(cu_k[:-1], kv_lens.long()).unsqueeze(1).to(local_indices.dtype)
+            local_indices = torch.where(local_indices >= 0, local_indices - seg_offsets, -1)
+
         attn_out = aligned_sparse_gqa_fwd(
             q_rot.view(T, self.num_heads, self.head_dim),
             k_global.reshape(-1, self.num_kv_heads, self.head_dim),
             v_global.reshape(-1, self.num_kv_heads, self.head_dim),
-            selected_token_ids.reshape(T, -1),
+            local_indices,
             cu_q,
             cu_k,
             kv_lens,
@@ -1169,7 +1174,7 @@ class Qwen3_8_FlashNextQSAAttention(Qwen3NextAttention):
             attention_width = min(max_visible_tokens, selected_token_ids.shape[-1])
             selected_token_ids = selected_token_ids[..., :attention_width]
             flex_mask = None
-            if x.is_cuda and self.backend.attn == "flex":
+            if x.is_cuda and self.backend.attn == "flex" and not self.backend.aligned_mode:
                 flex_mask = build_flex_qsa_mask(selected_token_ids, kv_length=kv_length, device=x.device)
         selection = QSARouteSelection(selected_token_ids=selected_token_ids, flex_mask=flex_mask)
         if replay is not None and replay[1] == "record":

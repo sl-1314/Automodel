@@ -1246,7 +1246,9 @@ class _AlignedMoERoutedFn(torch.autograd.Function):
 
             w13 = gate_and_up_projs.to(dtype).transpose(-1, -2).contiguous()
             w2 = down_projs.to(dtype).transpose(-1, -2).contiguous()
-            expected_m = max(1, (n_recv + n_local_experts - 1) // n_local_experts)
+            # DeepGEMM m_grouped_bf16_gemm_nt_masked selects a non-deterministic/corrupt
+            # schedule for expected_m > 64 on sparse masked_m layouts; <= 64 stays bitwise exact.
+            expected_m = min(64, max(1, (n_recv + n_local_experts - 1) // n_local_experts))
             down_grouped = torch.empty((n_recv, H), dtype=dtype, device=device)
 
             for s in range(0, total_padded_m, _AlignedMoERoutedFn._M_CHUNK):

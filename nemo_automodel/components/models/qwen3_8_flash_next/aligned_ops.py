@@ -526,6 +526,11 @@ class _AlignedChunkGatedDeltaRuleFn(torch.autograd.Function):
         cu_seqlens: torch.Tensor,
         num_seqs: int,
     ) -> torch.Tensor:
+        q = q.contiguous()
+        k = k.contiguous()
+        v = v.contiguous()
+        g = g.contiguous()
+        beta = beta.contiguous()
         ctx.save_for_backward(q, k, v, g, beta, cu_seqlens)
         ctx.scale = scale
         if _HAS_CHUNK_GDN and q.is_cuda:

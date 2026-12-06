@@ -37,10 +37,25 @@ from nemo_automodel.components.distributed.blockdiag_cp import BlockdiagCpModelS
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
 from nemo_automodel.components.models.gpt_oss.rope_utils import apply_rotary_emb_qk
 from nemo_automodel.components.models.qwen3_5_moe.cp_linear_attn import CPAwareGatedDeltaNet
+from nemo_automodel.components.models.qwen3_8_flash_next.aligned_ops import (
+    aligned_causal_conv1d,
+    aligned_chunk_gated_delta_rule,
+    aligned_fused_qk_gemma_rmsnorm_rope_gate,
+    aligned_fused_sigmoid_mul,
+    aligned_gdn_gating,
+    aligned_grouped_gemma_rmsnorm,
+    aligned_hc_combine,
+    aligned_kv_fp4_quant,
+    aligned_layer_norm_gated,
+    aligned_linear,
+    aligned_sparse_gqa_fwd,
+    get_sglang_cuda_rope,
+)
 from nemo_automodel.components.models.qwen3_8_flash_next.config import Qwen3_8_FlashNextTextConfig
 from nemo_automodel.components.models.qwen3_8_flash_next.cp import (
     Qwen3_8_FlashNextCPContext,
     qwen3_8_flash_next_cp_all_gather,
+    qwen3_8_flash_next_cp_left_halo,
 )
 from nemo_automodel.components.models.qwen3_8_flash_next.flex_qsa import build_flex_qsa_mask
 from nemo_automodel.components.models.qwen3_8_flash_next.qsa import (
@@ -177,6 +192,7 @@ class Qwen3_8_FlashNextRMSNormGated(nn.Module):
         eps: float = 1e-6,
         activation: str = "sigmoid",
         dtype: torch.dtype | None = None,
+        aligned_mode: bool = False,
     ) -> None:
         super().__init__()
         if activation not in ("sigmoid", "silu"):
@@ -184,6 +200,7 @@ class Qwen3_8_FlashNextRMSNormGated(nn.Module):
         self.weight = nn.Parameter(torch.ones(hidden_size, dtype=dtype))
         self.variance_epsilon = eps
         self.activation = activation
+        self.aligned_mode = aligned_mode
 
     def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         """Normalize in fp32, then apply the configured gate in fp32.
@@ -197,6 +214,13 @@ class Qwen3_8_FlashNextRMSNormGated(nn.Module):
         Returns:
             Tensor of shape ``[..., hidden_size]`` in the input dtype.
         """
+        if self.aligned_mode and hidden_states.is_cuda and self.activation == "sigmoid":
+            return aligned_layer_norm_gated(
+                hidden_states.reshape(-1, hidden_states.shape[-1]),
+                self.weight,
+                gate.reshape(-1, gate.shape[-1]),
+                self.variance_epsilon,
+            ).reshape_as(hidden_states)
         # SGLang's layernorm_gated kernel keeps xhat*weight and gate multiply
         # in fp32 and casts only at the output store.
         norm_fn = _rms_norm_gated_fp32_compiled if hidden_states.is_cuda else _rms_norm_gated_fp32
@@ -211,20 +235,29 @@ class Qwen3_8_FlashNextRMSNormGated(nn.Module):
 class Qwen3_8_FlashNextGatedDeltaNet(CPAwareGatedDeltaNet):
     """CP-aware GatedDeltaNet with Qwen3.8-Flash-Next's sigmoid output gate."""
 
-    def __init__(self, config: Qwen3_8_FlashNextTextConfig, layer_idx: int) -> None:
+    def __init__(
+        self, config: Qwen3_8_FlashNextTextConfig, layer_idx: int, backend: BackendConfig | None = None
+    ) -> None:
         super().__init__(config, layer_idx)
         output_gate_type = str(getattr(config, "output_gate_type", "sigmoid"))
         self._packed_global_cu_seqlens: torch.Tensor | None = None
         self._packed_global_cu_seqlens_cpu: torch.Tensor | None = None
+        self.aligned_mode = bool(getattr(backend, "aligned_mode", False))
         self.norm = Qwen3_8_FlashNextRMSNormGated(
             self.head_v_dim,
             eps=float(getattr(config, "rms_norm_eps")),
             activation=output_gate_type,
             dtype=get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16),
+            aligned_mode=self.aligned_mode,
         )
 
     def forward(
-        self, hidden_states: torch.Tensor, *, cu_seqlens_cpu: torch.Tensor | None = None, **kwargs: object
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        cu_seqlens_cpu: torch.Tensor | None = None,
+        cp_context: Qwen3_8_FlashNextCPContext | None = None,
+        **kwargs: object,
     ) -> torch.Tensor:
         """Route packed boundaries around the inherited non-CP varlen path.
 
@@ -253,6 +286,13 @@ class Qwen3_8_FlashNextGatedDeltaNet(CPAwareGatedDeltaNet):
         """
         cu_seqlens = kwargs.pop("cu_seqlens", None)
         cp_active = self._cp_mesh is not None and self._cp_mesh.size() > 1
+        if self.aligned_mode and hidden_states.is_cuda:
+            return self._forward_aligned(
+                hidden_states,
+                cu_seqlens=cu_seqlens,
+                cu_seqlens_cpu=cu_seqlens_cpu,
+                cp_context=cp_context if cp_active else None,
+            )
         if not cp_active or cu_seqlens is None:
             if cu_seqlens is not None:
                 boundaries = cu_seqlens.to(device=hidden_states.device, dtype=torch.long)
@@ -369,6 +409,155 @@ class Qwen3_8_FlashNextGatedDeltaNet(CPAwareGatedDeltaNet):
             blockdiag_state=contiguous_state,
         )
 
+    def _forward_aligned(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        cu_seqlens: torch.Tensor | None = None,
+        cu_seqlens_cpu: torch.Tensor | None = None,
+        cp_context: Qwen3_8_FlashNextCPContext | None = None,
+    ) -> torch.Tensor:
+        batch_size, seq_len, hidden_dim = hidden_states.shape
+        device = hidden_states.device
+        x2d = hidden_states.reshape(batch_size * seq_len, hidden_dim)
+        qkv = aligned_linear(x2d, self.in_proj_qkv.weight)
+        z = aligned_linear(x2d, self.in_proj_z.weight)
+        b = aligned_linear(x2d, self.in_proj_b.weight)
+        a = aligned_linear(x2d, self.in_proj_a.weight)
+
+        conv_w = self.conv1d.weight.squeeze(1)
+        conv_b = self.conv1d.bias
+        g_loc, beta_loc = self._fp32_params(a, b, aligned_mode=True)
+
+        if cp_context is None:
+            if cu_seqlens is not None:
+                q_start_loc = cu_seqlens.to(device=device, dtype=torch.int32)
+                seq_lens_cpu = tuple(
+                    int(v)
+                    for v in (cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens.cpu()).diff().tolist()
+                )
+            else:
+                q_start_loc = torch.arange(0, batch_size + 1, dtype=torch.int32, device=device) * seq_len
+                seq_lens_cpu = (seq_len,) * batch_size
+            qkv_conv = aligned_causal_conv1d(
+                qkv.transpose(0, 1),
+                conv_w,
+                conv_b,
+                q_start_loc,
+                seq_lens_cpu,
+                activation=self.activation,
+            ).transpose(0, 1)
+            q, k, v = torch.split(qkv_conv, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
+            q = q.view(1, batch_size * seq_len, self.num_k_heads, self.head_k_dim)
+            k = k.view(1, batch_size * seq_len, self.num_k_heads, self.head_k_dim)
+            v = v.view(1, batch_size * seq_len, self.num_v_heads, self.head_v_dim)
+            if self.num_v_heads // self.num_k_heads > 1:
+                rep = self.num_v_heads // self.num_k_heads
+                q = q.repeat_interleave(rep, dim=2)
+                k = k.repeat_interleave(rep, dim=2)
+            core_out = aligned_chunk_gated_delta_rule(
+                q,
+                k,
+                v,
+                g_loc,
+                beta_loc,
+                scale=self.head_k_dim**-0.5,
+                cu_seqlens=q_start_loc.long(),
+                num_seqs=len(seq_lens_cpu),
+            )
+            normed = self.norm(core_out.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim))
+            return aligned_linear(normed.reshape(batch_size * seq_len, -1), self.out_proj.weight).reshape(
+                batch_size, seq_len, -1
+            )
+
+        # Contiguous CP: exchange left halo for conv1d, gather Q/K/V/g/beta for global scan, slice local shard.
+        packed_cu = cu_seqlens if cu_seqlens is not None else cp_context.global_cu_seqlens
+        if packed_cu is None:
+            history = self.conv_kernel_size - 1
+            qkv_3d = qkv.view(batch_size, seq_len, -1)
+            halo = qwen3_8_flash_next_cp_left_halo(qkv_3d, cp_context, history=history)
+            qkv_halo = torch.cat((halo, qkv_3d), dim=1)
+            win_len = history + seq_len
+            q_start_loc_h = torch.arange(0, batch_size + 1, dtype=torch.int32, device=device) * win_len
+            qkv_conv_h = aligned_causal_conv1d(
+                qkv_halo.reshape(batch_size * win_len, -1).transpose(0, 1),
+                conv_w,
+                conv_b,
+                q_start_loc_h,
+                (win_len,) * batch_size,
+                activation=self.activation,
+            ).transpose(0, 1)
+            qkv_conv_loc = qkv_conv_h.view(batch_size, win_len, -1)[:, history:, :]
+            q_loc, k_loc, v_loc = torch.split(qkv_conv_loc, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
+            q_glob = qwen3_8_flash_next_cp_all_gather(q_loc, cp_context, sequence_dim=1, differentiable=True)
+            k_glob = qwen3_8_flash_next_cp_all_gather(k_loc, cp_context, sequence_dim=1, differentiable=True)
+            v_glob = qwen3_8_flash_next_cp_all_gather(v_loc, cp_context, sequence_dim=1, differentiable=True)
+            g_glob = qwen3_8_flash_next_cp_all_gather(
+                g_loc.view(batch_size, seq_len, -1), cp_context, sequence_dim=1, differentiable=True
+            )
+            beta_glob = qwen3_8_flash_next_cp_all_gather(
+                beta_loc.view(batch_size, seq_len, -1), cp_context, sequence_dim=1, differentiable=True
+            )
+            glob_seq = cp_context.global_sequence_length
+            cu_glob = torch.arange(0, batch_size + 1, dtype=torch.long, device=device) * glob_seq
+            num_seqs = batch_size
+        else:
+            qkv_glob = qwen3_8_flash_next_cp_all_gather(
+                qkv.view(batch_size, seq_len, -1), cp_context, sequence_dim=1, differentiable=True
+            )
+            g_glob = qwen3_8_flash_next_cp_all_gather(
+                g_loc.view(batch_size, seq_len, -1), cp_context, sequence_dim=1, differentiable=True
+            )
+            beta_glob = qwen3_8_flash_next_cp_all_gather(
+                beta_loc.view(batch_size, seq_len, -1), cp_context, sequence_dim=1, differentiable=True
+            )
+            glob_seq = cp_context.global_sequence_length
+            cu_cpu = (
+                cp_context.global_cu_seqlens_cpu.long()
+                if (packed_cu is cp_context.global_cu_seqlens and cp_context.global_cu_seqlens_cpu is not None)
+                else packed_cu.cpu().long()
+            )
+            cu_glob = packed_cu.to(device=device, dtype=torch.long)
+            if int(cu_cpu[-1]) < glob_seq:
+                cu_glob = F.pad(cu_glob, (0, 1), value=glob_seq)
+                cu_cpu = F.pad(cu_cpu, (0, 1), value=glob_seq)
+            seq_lens_cpu = tuple(int(v) for v in cu_cpu.diff().tolist())
+            qkv_conv_glob = aligned_causal_conv1d(
+                qkv_glob.reshape(glob_seq, -1).transpose(0, 1),
+                conv_w,
+                conv_b,
+                cu_glob.to(torch.int32),
+                seq_lens_cpu,
+                activation=self.activation,
+            ).transpose(0, 1)
+            q_glob, k_glob, v_glob = torch.split(qkv_conv_glob, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
+            num_seqs = len(seq_lens_cpu)
+
+        q_g = q_glob.reshape(1, batch_size * glob_seq, self.num_k_heads, self.head_k_dim)
+        k_g = k_glob.reshape(1, batch_size * glob_seq, self.num_k_heads, self.head_k_dim)
+        v_g = v_glob.reshape(1, batch_size * glob_seq, self.num_v_heads, self.head_v_dim)
+        if self.num_v_heads // self.num_k_heads > 1:
+            rep = self.num_v_heads // self.num_k_heads
+            q_g = q_g.repeat_interleave(rep, dim=2)
+            k_g = k_g.repeat_interleave(rep, dim=2)
+        core_glob = aligned_chunk_gated_delta_rule(
+            q_g,
+            k_g,
+            v_g,
+            g_glob.reshape(1, batch_size * glob_seq, self.num_v_heads),
+            beta_glob.reshape(1, batch_size * glob_seq, self.num_v_heads),
+            scale=self.head_k_dim**-0.5,
+            cu_seqlens=cu_glob,
+            num_seqs=num_seqs,
+        )
+        core_loc = core_glob.view(batch_size, glob_seq, self.num_v_heads, self.head_v_dim)[
+            :, cp_context.local_sequence_start : cp_context.local_sequence_end
+        ]
+        normed = self.norm(core_loc.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim))
+        return aligned_linear(normed.reshape(batch_size * seq_len, -1), self.out_proj.weight).reshape(
+            batch_size, seq_len, -1
+        )
+
 
 class Qwen3_8_FlashNextGroupedRMSNorm(nn.Module):
     """Gemma-style RMS normalization over fixed-width HyperConnection branches.
@@ -388,7 +577,14 @@ class Qwen3_8_FlashNextGroupedRMSNorm(nn.Module):
         has shape ``[hidden_size]`` and is applied as ``1 + weight``.
     """
 
-    def __init__(self, hidden_size: int, group_size: int, eps: float = 1e-6, static_shapes: bool = False) -> None:
+    def __init__(
+        self,
+        hidden_size: int,
+        group_size: int,
+        eps: float = 1e-6,
+        static_shapes: bool = False,
+        aligned_mode: bool = False,
+    ) -> None:
         super().__init__()
         if hidden_size <= 0 or group_size <= 0 or hidden_size % group_size != 0:
             raise ValueError(
@@ -399,6 +595,7 @@ class Qwen3_8_FlashNextGroupedRMSNorm(nn.Module):
         self.group_size = group_size
         self.eps = eps
         self.static_shapes = static_shapes
+        self.aligned_mode = aligned_mode
         self.weight = nn.Parameter(torch.zeros(hidden_size))
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -413,6 +610,8 @@ class Qwen3_8_FlashNextGroupedRMSNorm(nn.Module):
         """
         if hidden_states.shape[-1] != self.hidden_size:
             raise ValueError(f"Expected hidden width {self.hidden_size}, got {hidden_states.shape[-1]}")
+        if self.aligned_mode and hidden_states.is_cuda:
+            return aligned_grouped_gemma_rmsnorm(hidden_states, self.weight, self.group_size, self.eps)
         if self.static_shapes:
             norm_fn = _grouped_rms_norm_fp32_static
         else:
@@ -487,6 +686,7 @@ class Qwen3_8_FlashNextHyperConnection(nn.Module):
         self.lowrank_size = lowrank_size
         self.use_combine = use_combine
         self.compile_hc = backend.compile_hc
+        self.aligned_mode = bool(getattr(backend, "aligned_mode", False))
         parameter_dtype = get_dtype(dtype, torch.bfloat16)
 
         self.hc_norm = Qwen3_8_FlashNextGroupedRMSNorm(
@@ -494,6 +694,7 @@ class Qwen3_8_FlashNextHyperConnection(nn.Module):
             group_size=hidden_size,
             eps=rms_norm_eps,
             static_shapes=self.compile_hc,
+            aligned_mode=self.aligned_mode,
         )
         self.input_mix_weight_down = initialize_linear_module(
             backend.linear,
@@ -536,6 +737,12 @@ class Qwen3_8_FlashNextHyperConnection(nn.Module):
         if hidden_states.shape[-1] != self.flat_hidden_size:
             raise ValueError(f"Expected HC width {self.flat_hidden_size}, got {hidden_states.shape[-1]}")
         normalized = self.hc_norm(hidden_states)
+        if self.aligned_mode and hidden_states.is_cuda:
+            projection_input = normalized.to(dtype=self.input_mix_weight_down.weight.dtype)
+            gates = F.silu(aligned_linear(projection_input, self.input_mix_weight_down.weight) / self.hc_count)
+            up = aligned_linear(gates, self.input_mix_weight_up.weight)
+            mixed = _hc_read_static(up, normalized, self.hc_count)
+            return mixed, Qwen3_8_FlashNextHyperConnectionResidual(hidden_states, normalized)
         # FSDP may keep the residual stream in fp32 while materializing the
         # projection weights in bf16 for compute. Match the projection dtype at
         # the linear boundary, then combine its gates with the original
@@ -570,6 +777,15 @@ class Qwen3_8_FlashNextHyperConnection(nn.Module):
             raise ValueError(f"Expected block output width {self.hidden_size}, got {block_output.shape[-1]}")
         if residual.hidden_states.shape[-1] != self.flat_hidden_size:
             raise ValueError(f"Expected residual width {self.flat_hidden_size}, got {residual.hidden_states.shape[-1]}")
+        if self.aligned_mode and block_output.is_cuda:
+            return aligned_hc_combine(
+                block_output,
+                residual.hidden_states,
+                residual.normalized_states,
+                self.block_inject_weight.weight,
+                self.hc_count,
+                self.hidden_size,
+            )
         projection_input = residual.normalized_states.to(dtype=self.block_inject_weight.weight.dtype)
         write_fn = _hc_write_static if self.compile_hc else _hc_write
         return write_fn(residual.hidden_states, block_output, self.block_inject_weight(projection_input), self.hc_count)
@@ -643,7 +859,9 @@ class Qwen3_8_FlashNextQSAAttention(Qwen3NextAttention):
         # copy, then discard the unused callable and retain the real backend.
         parent_backend = replace(backend, attn="sdpa")
         super().__init__(config, layer_idx, parent_backend)
+        self.text_config = config
         self.backend = backend
+        self.kv_fp4_quant = bool(getattr(config, "kv_fp4_quant", True))
         self.attn_module = None
         self.attn_func = None
         self.qsa_cuda_kernel = select_qsa_cuda_kernel(backend.attn)
@@ -666,6 +884,7 @@ class Qwen3_8_FlashNextQSAAttention(Qwen3NextAttention):
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         cp_context: Qwen3_8_FlashNextCPContext | None = None,
+        position_ids: torch.Tensor | None = None,
         **attn_kwargs: Unpack[_AttentionKwargs],
     ) -> torch.Tensor:
         """Select compressed blocks and run model-owned sparse GQA.
@@ -734,8 +953,17 @@ class Qwen3_8_FlashNextQSAAttention(Qwen3NextAttention):
             attention_mask=attention_mask,
             cp_context=cp_context,
             packed_cu_seqlens=packed_cu_seqlens,
+            position_ids=position_ids,
         )
         selected_token_ids, flex_mask = selection.selected_token_ids, selection.flex_mask
+        if self.backend.aligned_mode and x.is_cuda:
+            return self._forward_aligned(
+                x,
+                selected_token_ids=selected_token_ids,
+                cp_context=cp_context,
+                packed_cu_seqlens=packed_cu_seqlens,
+                position_ids=position_ids,
+            )
         query = self.q_proj(x).view(batch_size, sequence_length, -1, self.head_dim * 2)
         key = self.k_proj(x).view(batch_size, sequence_length, -1, self.head_dim)
         value = self.v_proj(x).view(batch_size, sequence_length, -1, self.head_dim)
@@ -770,6 +998,129 @@ class Qwen3_8_FlashNextQSAAttention(Qwen3NextAttention):
         attn_output = attn_output * torch.sigmoid(gate)
         return self.o_proj(attn_output)
 
+    def _forward_aligned(
+        self,
+        x: torch.Tensor,
+        *,
+        selected_token_ids: torch.Tensor,
+        cp_context: Qwen3_8_FlashNextCPContext | None,
+        packed_cu_seqlens: torch.Tensor | None,
+        position_ids: torch.Tensor | None,
+    ) -> torch.Tensor:
+        batch_size, sequence_length, _ = x.shape
+        device = x.device
+        T = batch_size * sequence_length
+        x2d = x.reshape(T, -1)
+        w_qkv = torch.cat([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], dim=0)
+        qkv = aligned_linear(x2d, w_qkv)
+        q_size = self.num_heads * self.head_dim
+        kv_size = self.num_kv_heads * self.head_dim
+        q_gate, k_raw, v_raw = qkv.split([q_size * 2, kv_size, kv_size], dim=-1)
+
+        sgl_rope = get_sglang_cuda_rope(self.text_config, device, x.dtype)
+        mrope_axis_map: torch.Tensor | None = None
+        if packed_cu_seqlens is not None:
+            host_bounds = (
+                cp_context.global_cu_seqlens_cpu.long()
+                if (cp_context is not None and packed_cu_seqlens is cp_context.global_cu_seqlens and cp_context.global_cu_seqlens_cpu is not None)
+                else packed_cu_seqlens.cpu().long()
+            )
+            q_offset = 0 if cp_context is None else cp_context.local_sequence_start
+            glob_len = sequence_length if cp_context is None else cp_context.global_sequence_length
+            glob_pos = torch.arange(glob_len, device=device, dtype=torch.long)
+            for ds, de in zip(host_bounds.tolist()[:-1], host_bounds.tolist()[1:]):
+                glob_pos[ds:de] = torch.arange(de - ds, device=device, dtype=torch.long)
+            pos_flat = glob_pos[q_offset : q_offset + sequence_length]
+        elif position_ids is not None:
+            if position_ids.ndim == 3:
+                if bool(torch.equal(position_ids[0], position_ids[1])) and bool(torch.equal(position_ids[0], position_ids[2])):
+                    pos_flat = position_ids[0].reshape(T).long()
+                else:
+                    pos_flat = position_ids.reshape(3, T).long()
+                    mrope_axis_map = sgl_rope.axis_map.to(torch.int32)
+            else:
+                pos_flat = position_ids.reshape(T).long()
+        else:
+            q_offset = 0 if cp_context is None else cp_context.local_sequence_start
+            pos_flat = (
+                torch.arange(q_offset, q_offset + sequence_length, device=device, dtype=torch.long)
+                .unsqueeze(0)
+                .expand(batch_size, -1)
+                .reshape(T)
+            )
+
+        q_eps = float(getattr(self.q_norm, "eps", getattr(self.q_norm, "variance_epsilon", 1e-6)))
+        q_rot, k_rot, gate_rot = aligned_fused_qk_gemma_rmsnorm_rope_gate(
+            q_gate,
+            k_raw,
+            self.q_norm.weight,
+            self.k_norm.weight,
+            sgl_rope.cos_sin_cache,
+            pos_flat,
+            q_eps,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_dim,
+            sgl_rope.rotary_dim,
+            has_gate=True,
+            mrope_axis_map=mrope_axis_map,
+        )
+        if self.kv_fp4_quant:
+            k_rot = aligned_kv_fp4_quant(k_rot, self.head_dim)
+            v_raw = aligned_kv_fp4_quant(v_raw, self.head_dim)
+
+        if cp_context is not None:
+            k_global = qwen3_8_flash_next_cp_all_gather(
+                k_rot.view(batch_size, sequence_length, self.num_kv_heads, self.head_dim),
+                cp_context,
+                sequence_dim=1,
+                differentiable=True,
+            )
+            v_global = qwen3_8_flash_next_cp_all_gather(
+                v_raw.view(batch_size, sequence_length, self.num_kv_heads, self.head_dim),
+                cp_context,
+                sequence_dim=1,
+                differentiable=True,
+            )
+        else:
+            k_global = k_rot.view(batch_size, sequence_length, self.num_kv_heads, self.head_dim)
+            v_global = v_raw.view(batch_size, sequence_length, self.num_kv_heads, self.head_dim)
+
+        if packed_cu_seqlens is not None:
+            if cp_context is None:
+                cu_q = cu_k = packed_cu_seqlens.to(device=device, dtype=torch.int32)
+                kv_lens = cu_k.diff().to(torch.int32)
+                max_q = int(kv_lens.max().item())
+            else:
+                cu_q = torch.tensor([0, sequence_length], dtype=torch.int32, device=device)
+                cu_k = torch.tensor([0, cp_context.global_sequence_length], dtype=torch.int32, device=device)
+                kv_lens = torch.tensor([cp_context.local_sequence_end], dtype=torch.int32, device=device)
+                max_q = sequence_length
+        else:
+            cu_q = torch.arange(0, batch_size + 1, dtype=torch.int32, device=device) * sequence_length
+            if cp_context is None:
+                cu_k = cu_q
+                kv_lens = torch.full((batch_size,), sequence_length, dtype=torch.int32, device=device)
+            else:
+                cu_k = torch.arange(0, batch_size + 1, dtype=torch.int32, device=device) * cp_context.global_sequence_length
+                kv_lens = torch.full((batch_size,), cp_context.local_sequence_end, dtype=torch.int32, device=device)
+            max_q = sequence_length
+
+        attn_out = aligned_sparse_gqa_fwd(
+            q_rot.view(T, self.num_heads, self.head_dim),
+            k_global.reshape(-1, self.num_kv_heads, self.head_dim),
+            v_global.reshape(-1, self.num_kv_heads, self.head_dim),
+            selected_token_ids.reshape(T, -1),
+            cu_q,
+            cu_k,
+            kv_lens,
+            self.scaling,
+            max_q=max_q,
+            is_cp=(cp_context is not None),
+        )
+        attn_gated = aligned_fused_sigmoid_mul(attn_out.reshape(T, -1), gate_rot.view(T, -1))
+        return aligned_linear(attn_gated, self.o_proj.weight).reshape(batch_size, sequence_length, -1)
+
     def _select_routes(
         self,
         x: torch.Tensor,
@@ -778,6 +1129,7 @@ class Qwen3_8_FlashNextQSAAttention(Qwen3NextAttention):
         attention_mask: torch.Tensor | None,
         cp_context: Qwen3_8_FlashNextCPContext | None,
         packed_cu_seqlens: torch.Tensor | None,
+        position_ids: torch.Tensor | None = None,
     ) -> QSARouteSelection:
         """Run the frozen indexer, or replay its recorded routes during checkpoint recompute.
 
@@ -800,12 +1152,16 @@ class Qwen3_8_FlashNextQSAAttention(Qwen3NextAttention):
                 return cached
 
         with qsa_route_selection_region():
+            idx_kwargs: dict[str, object] = {}
+            if self.backend.aligned_mode and position_ids is not None:
+                idx_kwargs["position_ids"] = position_ids
             selected_token_ids = self.indexer(
                 x,
                 freqs_cis=freqs_cis,
                 attention_mask=None if packed_cu_seqlens is not None else attention_mask,
                 cp_context=cp_context,
                 cu_seqlens=packed_cu_seqlens,
+                **idx_kwargs,
             )
             max_visible_tokens, kv_length = _qsa_route_extents(
                 x.shape[1], packed_cu_seqlens=packed_cu_seqlens, cp_context=cp_context
@@ -875,7 +1231,7 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
         # decoder block eager while checkpointing every other Qwen3.8-Flash-Next block.
         self._nemo_disable_activation_checkpointing = ple is not None
         if self.layer_type == "linear_attention":
-            self.linear_attn = Qwen3_8_FlashNextGatedDeltaNet(config, layer_idx)
+            self.linear_attn = Qwen3_8_FlashNextGatedDeltaNet(config, layer_idx, backend=backend)
         elif self.layer_type == "full_attention":
             self.self_attn = Qwen3_8_FlashNextQSAAttention(config, layer_idx, backend)
         else:
@@ -999,6 +1355,7 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
                 position_ids=position_ids,
                 cu_seqlens=packed_cu_seqlens,
                 cu_seqlens_cpu=packed_cu_seqlens_cpu,
+                cp_context=cp_context,
             )
         else:
             qsa_mask = attention_mask
@@ -1009,6 +1366,7 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
                 attention_mask=qsa_mask,
                 freqs_cis=freqs_cis,
                 cp_context=cp_context,
+                position_ids=position_ids,
                 **attn_kwargs,
             )
         hidden_states = self.attn_hyper_connection.combine(attn_output, attn_residual)

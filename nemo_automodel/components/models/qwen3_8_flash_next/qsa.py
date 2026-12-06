@@ -635,6 +635,8 @@ class Qwen3_8_FlashNextQSAIndexer(nn.Module):
             raise ValueError("qsa_indexer_query_chunk_size must be positive or None (size by score memory)")
 
         dtype = get_dtype(getattr(config, "torch_dtype", None), torch.bfloat16)
+        self.text_config = config
+        self.aligned_mode = bool(getattr(backend, "aligned_mode", False))
         self.index_qk_proj = initialize_linear_module(
             backend.linear,
             self.hidden_size,
@@ -660,6 +662,7 @@ class Qwen3_8_FlashNextQSAIndexer(nn.Module):
         attention_mask: torch.Tensor | None = None,
         cp_context: Qwen3_8_FlashNextCPContext | None = None,
         cu_seqlens: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Return selected logical token IDs for every physical query row.
 
@@ -683,6 +686,14 @@ class Qwen3_8_FlashNextQSAIndexer(nn.Module):
         """
         if hidden_states.ndim != 3 or hidden_states.shape[-1] != self.hidden_size:
             raise ValueError(f"QSA hidden_states must be [B, S, {self.hidden_size}], got {tuple(hidden_states.shape)}")
+        if self.aligned_mode and hidden_states.is_cuda:
+            return self._forward_aligned(
+                hidden_states,
+                attention_mask=attention_mask,
+                cp_context=cp_context,
+                cu_seqlens=cu_seqlens,
+                position_ids=position_ids,
+            )
         if cu_seqlens is not None:
             if attention_mask is not None:
                 raise ValueError("QSA packed routing takes document boundaries from cu_seqlens, not attention_mask")
@@ -950,6 +961,141 @@ class Qwen3_8_FlashNextQSAIndexer(nn.Module):
             )
             packed_routes[:, overlap_start - local_start : overlap_end - local_start] = global_routes
         return packed_routes
+
+    @torch.no_grad()
+    def _forward_aligned(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        attention_mask: torch.Tensor | None = None,
+        cp_context: Qwen3_8_FlashNextCPContext | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+        position_ids: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        from nemo_automodel.components.models.qwen3_8_flash_next.aligned_ops import (
+            aligned_linear,
+            aligned_qsa_index_compress_k,
+            aligned_qsa_index_prep_q_and_raw_k,
+            aligned_qsa_index_select,
+            get_sglang_cuda_rope,
+        )
+
+        batch_size, seq_len, _ = hidden_states.shape
+        device = hidden_states.device
+        sgl_rope = get_sglang_cuda_rope(self.text_config, device, hidden_states.dtype)
+        eps = float(getattr(self.q_layernorm, "eps", getattr(self.q_layernorm, "variance_epsilon", 1e-6)))
+        k_eps = float(getattr(self.k_layernorm, "eps", getattr(self.k_layernorm, "variance_epsilon", 1e-6)))
+
+        if cu_seqlens is not None:
+            if batch_size != 1:
+                raise ValueError(f"QSA packed routing requires batch=1, got {batch_size}")
+            host_boundaries = (
+                cp_context.global_cu_seqlens_cpu.to(dtype=torch.long)
+                if (cp_context is not None and cu_seqlens is cp_context.global_cu_seqlens and cp_context.global_cu_seqlens_cpu is not None)
+                else cu_seqlens.cpu().to(dtype=torch.long)
+            )
+            qk = aligned_linear(hidden_states.reshape(seq_len, -1), self.index_qk_proj.weight)
+            q_offset = 0 if cp_context is None else cp_context.local_sequence_start
+            if position_ids is not None and position_ids.ndim == 2:
+                pos_flat = position_ids.reshape(-1).long()
+            elif position_ids is not None and position_ids.ndim == 3:
+                pos_flat = position_ids.reshape(3, -1).long()
+            else:
+                # Build per-document local positions for each token in the local slice
+                global_len = seq_len if cp_context is None else cp_context.global_sequence_length
+                global_pos = torch.arange(global_len, device=device, dtype=torch.long)
+                for ds, de in zip(host_boundaries.tolist()[:-1], host_boundaries.tolist()[1:]):
+                    global_pos[ds:de] = torch.arange(de - ds, device=device, dtype=torch.long)
+                pos_flat = global_pos[q_offset : q_offset + seq_len]
+
+            q_rot, key_buf, rope_pos_buf = aligned_qsa_index_prep_q_and_raw_k(
+                qk, pos_flat, sgl_rope.cos_sin_cache, sgl_rope.axis_map,
+                self.q_layernorm.weight, self.num_query_heads, sgl_rope.rotary_dim, eps,
+            )
+            if cp_context is not None:
+                key_buf = qwen3_8_flash_next_cp_all_gather(
+                    key_buf.unsqueeze(0), cp_context, sequence_dim=1, differentiable=False
+                ).squeeze(0)
+                rope_pos_buf = qwen3_8_flash_next_cp_all_gather(
+                    rope_pos_buf.unsqueeze(0), cp_context, sequence_dim=1, differentiable=False
+                ).squeeze(0)
+            route_width = self.token_budget + self.compress_ratio - 1
+            packed_routes = torch.full((1, seq_len, route_width), -1, dtype=torch.int32, device=device)
+            local_start = q_offset
+            local_end = q_offset + seq_len
+            for ds, de in zip(host_boundaries.tolist()[:-1], host_boundaries.tolist()[1:]):
+                ov_s = max(ds, local_start)
+                ov_e = min(de, local_end)
+                if ov_s >= ov_e:
+                    continue
+                doc_len = de - ds
+                q_doc = q_rot[ov_s - local_start : ov_e - local_start].unsqueeze(0)
+                comp_k = aligned_qsa_index_compress_k(
+                    key_buf[ds:de], rope_pos_buf[ds:de], sgl_rope.cos_sin_cache, sgl_rope.axis_map,
+                    self.k_layernorm.weight, self.compress_ratio, sgl_rope.rotary_dim, k_eps,
+                ).unsqueeze(0)
+                doc_routes = aligned_qsa_index_select(
+                    q_doc, comp_k, torch.tensor([doc_len], device=device, dtype=torch.long),
+                    token_budget=self.token_budget, compress_ratio=self.compress_ratio,
+                    query_position_offset=ov_s - ds, global_sequence_length=doc_len,
+                )
+                global_routes = torch.where(doc_routes >= 0, doc_routes + ds, -1)
+                packed_routes[:, ov_s - local_start : ov_e - local_start] = global_routes
+            return packed_routes
+
+        if cp_context is None:
+            sequence_lengths = right_padded_sequence_lengths(
+                attention_mask, batch_size=batch_size, sequence_length=seq_len, device=device
+            )
+            query_position_offset = 0
+            global_seq_len = seq_len
+        else:
+            sequence_lengths = cp_context.global_sequence_lengths.to(device)
+            query_position_offset = cp_context.local_sequence_start
+            global_seq_len = cp_context.global_sequence_length
+
+        T = batch_size * seq_len
+        qk = aligned_linear(hidden_states.reshape(T, -1), self.index_qk_proj.weight)
+        if position_ids is not None:
+            pos_flat = (
+                position_ids.reshape(3, T).long()
+                if position_ids.ndim == 3
+                else position_ids.reshape(T).long()
+            )
+        else:
+            pos_flat = (
+                torch.arange(query_position_offset, query_position_offset + seq_len, device=device, dtype=torch.long)
+                .unsqueeze(0)
+                .expand(batch_size, -1)
+                .reshape(T)
+            )
+        q_rot, key_buf, rope_pos_buf = aligned_qsa_index_prep_q_and_raw_k(
+            qk, pos_flat, sgl_rope.cos_sin_cache, sgl_rope.axis_map,
+            self.q_layernorm.weight, self.num_query_heads, sgl_rope.rotary_dim, eps,
+        )
+        key_3d = key_buf.view(batch_size, seq_len, self.head_dim)
+        rpos_3d = rope_pos_buf.view(batch_size, seq_len, 3)
+        if cp_context is not None:
+            key_3d = qwen3_8_flash_next_cp_all_gather(key_3d, cp_context, sequence_dim=1, differentiable=False)
+            rpos_3d = qwen3_8_flash_next_cp_all_gather(rpos_3d, cp_context, sequence_dim=1, differentiable=False)
+
+        comp_ks = [
+            aligned_qsa_index_compress_k(
+                key_3d[b], rpos_3d[b], sgl_rope.cos_sin_cache, sgl_rope.axis_map,
+                self.k_layernorm.weight, self.compress_ratio, sgl_rope.rotary_dim, k_eps,
+            )
+            for b in range(batch_size)
+        ]
+        compressed_key = torch.stack(comp_ks, dim=0)  # [B, num_blocks, 1, D]
+        return aligned_qsa_index_select(
+            q_rot.view(batch_size, seq_len, self.num_query_heads, self.head_dim),
+            compressed_key,
+            sequence_lengths,
+            token_budget=self.token_budget,
+            compress_ratio=self.compress_ratio,
+            query_position_offset=query_position_offset,
+            global_sequence_length=global_seq_len,
+        )
 
     @torch.no_grad()
     def init_weights(self, init_std: float = 0.02) -> None:

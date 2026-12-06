@@ -172,6 +172,11 @@ def _parallelize_unsharded_fsdp2(
                 apply_submodule_checkpointing(layers, detect_kv_sharing_and_maybe_disable_cache(model))
     if mesh_context.reapply_trainability is not None:
         mesh_context.reapply_trainability(model)
+    prepare_model_owned_dtensors = getattr(model, "_nemo_prepare_model_owned_dtensors", None)
+    if prepare_model_owned_dtensors is not None and mesh_context.device_mesh is not None:
+        from nemo_automodel.components.distributed.parallelizer import get_fsdp_dp_mesh
+
+        prepare_model_owned_dtensors(get_fsdp_dp_mesh(mesh_context.device_mesh, "dp_replicate", "dp_shard_cp"))
     # No fully_shard hooks run on this path, so its mixed-precision policy
     # cannot provide compute casts. Autocast preserves resident/master weights
     # and precision-sensitive buffers, including during checkpoint recomputation.

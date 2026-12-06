@@ -764,7 +764,11 @@ class SSMGate(torch.nn.Module):
         self.A_log = torch.nn.Parameter(torch.empty(num_v_heads, dtype=dtype))
         self.dt_bias = torch.nn.Parameter(torch.empty(num_v_heads, dtype=dtype))
 
-    def forward(self, a: torch.Tensor) -> torch.Tensor:
+    def forward(self, a: torch.Tensor, b: torch.Tensor | None = None, *, aligned_mode: bool = False) -> torch.Tensor:
+        if aligned_mode and b is not None and a.is_cuda:
+            from nemo_automodel.components.models.qwen3_8_flash_next.aligned_ops import aligned_gdn_gating
+
+            return aligned_gdn_gating(self.A_log, a, b, self.dt_bias)
         return -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
 
 

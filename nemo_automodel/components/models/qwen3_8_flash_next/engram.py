@@ -30,6 +30,7 @@ from torch.distributed.tensor import DTensor, Shard
 
 from nemo_automodel.components.distributed.tp_replicas import exclude_from_tp_replica_sync
 from nemo_automodel.components.models.common import BackendConfig, initialize_linear_module
+from nemo_automodel.components.models.qwen3_8_flash_next.aligned_ops import aligned_linear
 from nemo_automodel.components.models.qwen3_8_flash_next.cp import (
     Qwen3_8_FlashNextCPContext,
     qwen3_8_flash_next_cp_left_halo,
@@ -587,7 +588,7 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
         if self.owner_group_pending:
             self.bind_owner_group(fsdp_mesh.get_group())
         if self.process_group is None:
-            raise RuntimeError("A single-rank reference Engram table must remain an ordinary Parameter")
+            return self.weight
         if fsdp_mesh.size() != self.owner_world_size:
             raise ValueError(
                 "The Engram owner group and FSDP mesh must have the same size: "
@@ -1356,6 +1357,7 @@ class Qwen3_8_FlashNextPLELayer(nn.Module):
         self.ple_embed_dim = ple_embed_dim
         self.conv_kernel_size = conv_kernel_size
         self.short_conv_dilation = ple_embedding.ngram_size
+        self.aligned_mode = bool(getattr(backend, "aligned_mode", False))
         parameter_dtype = get_dtype(dtype, torch.bfloat16)
         self.key_proj = initialize_linear_module(
             backend.linear,
@@ -1375,16 +1377,19 @@ class Qwen3_8_FlashNextPLELayer(nn.Module):
             self.hc_hidden_size,
             group_size=hidden_size,
             eps=rms_norm_eps,
+            aligned_mode=self.aligned_mode,
         )
         self.norm_query = Qwen3_8_FlashNextGroupedRMSNorm(
             self.hc_hidden_size,
             group_size=hidden_size,
             eps=rms_norm_eps,
+            aligned_mode=self.aligned_mode,
         )
         self.norm_conv = Qwen3_8_FlashNextGroupedRMSNorm(
             self.hc_hidden_size,
             group_size=hidden_size,
             eps=rms_norm_eps,
+            aligned_mode=self.aligned_mode,
         )
         self.conv1d = nn.Conv1d(
             in_channels=self.hc_hidden_size,
@@ -1449,9 +1454,10 @@ class Qwen3_8_FlashNextPLELayer(nn.Module):
             channels_first = torch.cat((left_halo, hidden_states), dim=1).transpose(1, 2)
         if sequence_ids is not None:
             return F.silu(self._segmented_conv(channels_first.transpose(1, 2), cp_context, sequence_ids))
+        conv_w = self.conv1d.weight.to(dtype=channels_first.dtype)
         convolved = F.conv1d(
             channels_first,
-            self.conv1d.weight,
+            conv_w,
             bias=None,
             dilation=self.short_conv_dilation,
             groups=self.hc_hidden_size,
@@ -1484,12 +1490,13 @@ class Qwen3_8_FlashNextPLELayer(nn.Module):
         # Segment of every row; -1 marks history before the global row start.
         segment = torch.where(positions >= 0, sequence_ids[:, positions.clamp_min(0)], -1)
         rows = []
+        conv_w = self.conv1d.weight.to(dtype=padded.dtype)
         for row, row_segment in zip(padded, segment):
             _, run_lengths = torch.unique_consecutive(row_segment, return_counts=True)
             runs = [
                 F.conv1d(
                     F.pad(run.t(), (history, 0)),
-                    self.conv1d.weight,
+                    conv_w,
                     bias=None,
                     dilation=self.short_conv_dilation,
                     groups=self.hc_hidden_size,
@@ -1570,8 +1577,12 @@ class Qwen3_8_FlashNextPLELayer(nn.Module):
         # Match the block activation dtype at the projection boundary; autograd
         # casts the table gradient back to the parameter's storage dtype.
         embeddings = embeddings.to(dtype=hidden_states.dtype)
-        key = self.key_proj(embeddings).unflatten(-1, (self.hc_count, self.hidden_size))
-        value = self.value_proj(embeddings)
+        if self.aligned_mode and hidden_states.is_cuda:
+            key = aligned_linear(embeddings, self.key_proj.weight).unflatten(-1, (self.hc_count, self.hidden_size))
+            value = aligned_linear(embeddings, self.value_proj.weight)
+        else:
+            key = self.key_proj(embeddings).unflatten(-1, (self.hc_count, self.hidden_size))
+            value = self.value_proj(embeddings)
         query = hidden_states.unflatten(-1, (self.hc_count, self.hidden_size))
         normalized_key = self._apply_branch_norm(self.norm_key, key)
         normalized_query = self._apply_branch_norm(self.norm_query, query)

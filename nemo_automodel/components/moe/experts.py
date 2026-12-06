@@ -790,6 +790,7 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         # GEMMs through torchao's MXFP8 kernel (see _torch_mm_experts_fwd).
         self.use_torch_mm = backend is not None and backend.experts in ("gmm", "torch_mm", "torch_mm_mxfp8")
         self.use_mxfp8 = backend is not None and backend.experts == "torch_mm_mxfp8"
+        self.aligned_mode = bool(getattr(backend, "aligned_mode", False))
         if backend is not None and backend.compile_router_weight:
             _compile_router_weight_cores()
 
@@ -966,6 +967,29 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
             if self.expert_bias
             else None
         )
+
+        if (
+            self.aligned_mode
+            and x.is_cuda
+            and not self.expert_bias
+            and self.is_gated
+            and post_expert_output is None
+            and per_expert_output is None
+        ):
+            from nemo_automodel.components.models.qwen3_8_flash_next.aligned_ops import aligned_moe_routed
+
+            ep_group = ep_mesh.get_group() if ep_size > 1 else None
+            return aligned_moe_routed(
+                x,
+                token_mask,
+                weights,
+                indices,
+                gate_and_up_projs,
+                down_projs,
+                ep_group=ep_group,
+                ep_size=ep_size,
+                ep_rank=ep_rank,
+            ).to(input_dtype)
 
         # EP variable-length all-gather
         if ep_size > 1:

@@ -33,6 +33,7 @@ parallelism, or packed sequences, are rejected.
 
 from __future__ import annotations
 
+import contextlib
 import copy
 from dataclasses import dataclass
 from functools import partial
@@ -234,7 +235,7 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
                     dtype=self.model_dtype,
                     # The owner group is the FSDP mesh of the pipeline stage that
                     # holds this layer; the parallelizer binds it.
-                    bind_owner_group_later=engram_process_group is None and distributed,
+                    bind_owner_group_later=engram_process_group is None and distributed and dist.get_world_size() > 1,
                 )
                 ple_embedding = Qwen3_8_FlashNextNGramEmbedding(
                     table,
@@ -406,9 +407,16 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
         if padding_mask is None and attention_mask is not None and attention_mask.ndim <= 2:
             padding_mask = attention_mask.bool().logical_not()
 
-        cos, sin = self.rotary_emb(inputs_embeds, position_ids)
-        rotary_width = cos.shape[-1] // 2
-        freqs_cis = torch.cat((cos[..., :rotary_width], sin[..., :rotary_width]), dim=-1)
+        if bool(getattr(self.backend, "aligned_mode", False)) and inputs_embeds.is_cuda:
+            from .aligned_ops import get_sglang_cuda_rope
+
+            sgl_rope = get_sglang_cuda_rope(self.config, inputs_embeds.device, inputs_embeds.dtype)
+            pos_1d = position_ids[0] if position_ids.ndim == 3 else position_ids
+            freqs_cis = sgl_rope.cos_sin_cache[pos_1d.long()]
+        else:
+            cos, sin = self.rotary_emb(inputs_embeds, position_ids)
+            rotary_width = cos.shape[-1] // 2
+            freqs_cis = torch.cat((cos[..., :rotary_width], sin[..., :rotary_width]), dim=-1)
 
         hidden_states = inputs_embeds
         captured_states: list[torch.Tensor] | None = [hidden_states] if output_hidden_states else None
@@ -696,7 +704,11 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         )
         dtype = _resolve_model_dtype(config.text_config)
         self.lm_head = LMHead(
-            config.text_config.hidden_size, config.text_config.vocab_size, dtype=dtype, logits_dtype=logits_dtype
+            config.text_config.hidden_size,
+            config.text_config.vocab_size,
+            dtype=dtype,
+            logits_dtype=logits_dtype,
+            aligned_mode=bool(getattr(self.backend, "aligned_mode", False)),
         )
         self.vocab_size = config.text_config.vocab_size
         self.pad_token_id = config.text_config.pad_token_id if config.text_config.pad_token_id is not None else -1
@@ -765,11 +777,12 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             because the model consumes their local shards directly.
         """
         parameters: set[nn.Parameter] = set()
+        owner_mesh = fsdp_mesh._flatten() if fsdp_mesh.ndim > 1 else fsdp_mesh
         for layer in self.model.language_model.layers.values():
             if layer.ple is None:
                 continue
             table = layer.ple.ple_embedding.ngram_embedding
-            parameter = table.parallelize_weight(fsdp_mesh)
+            parameter = table.parallelize_weight(owner_mesh)
             if id(parameter) not in {id(registered) for registered in self.parameters()}:
                 raise RuntimeError("The parallelized Engram DTensor is not registered on the Qwen3.8-Flash-Next model")
             parameters.add(parameter)
@@ -992,7 +1005,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         return_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
         )
-        outputs = self.model(
+        outputs = self._forward_aligned_or_native(
             input_ids=input_ids,
             attention_mask=attention_mask,
             position_ids=position_ids,
@@ -1001,21 +1014,63 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             image_grid_thw=image_grid_thw,
             mm_token_type_ids=mm_token_type_ids,
             past_key_values=past_key_values,
-            output_hidden_states=capture_all_hidden_states,
+            capture_all_hidden_states=capture_all_hidden_states,
             _qwen3_8_flash_next_cp_context=_qwen3_8_flash_next_cp_context,
+            logits_to_keep=logits_to_keep,
             **kwargs,
         )
-        last_hidden_state = outputs.last_hidden_state
-        logits = (
-            last_hidden_state
-            if self.lm_head is None
-            else self.lm_head(slice_logits_to_keep(last_hidden_state, logits_to_keep))
-        )
+        last_hidden_state, logits = outputs
         if capture_all_hidden_states:
-            hidden_states = outputs.hidden_states
+            hidden_states = self._last_captured_hidden_states
         else:
             hidden_states = last_hidden_state if return_hidden_states else None
+        self._last_captured_hidden_states = None
         return Qwen3_8_FlashNextCausalLMOutput(logits=logits, past_key_values=None, hidden_states=hidden_states)
+
+    def _forward_aligned_or_native(
+        self,
+        *,
+        input_ids: torch.Tensor | None,
+        attention_mask: torch.Tensor | None,
+        position_ids: torch.Tensor | None,
+        inputs_embeds: torch.Tensor | None,
+        pixel_values: torch.Tensor | None,
+        image_grid_thw: torch.Tensor | None,
+        mm_token_type_ids: torch.Tensor | None,
+        past_key_values: Cache | None,
+        capture_all_hidden_states: bool,
+        _qwen3_8_flash_next_cp_context: Qwen3_8_FlashNextCPContext | None,
+        logits_to_keep: int | torch.Tensor,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ref_t = input_ids if input_ids is not None else inputs_embeds
+        ctx = (
+            torch.autocast(device_type=ref_t.device.type, enabled=False)
+            if (bool(getattr(self.backend, "aligned_mode", False)) and ref_t is not None and ref_t.is_cuda)
+            else contextlib.nullcontext()
+        )
+        with ctx:
+            outputs = self.model(
+                input_ids=input_ids,
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                inputs_embeds=inputs_embeds,
+                pixel_values=pixel_values,
+                image_grid_thw=image_grid_thw,
+                mm_token_type_ids=mm_token_type_ids,
+                past_key_values=past_key_values,
+                output_hidden_states=capture_all_hidden_states,
+                _qwen3_8_flash_next_cp_context=_qwen3_8_flash_next_cp_context,
+                **kwargs,
+            )
+            last_hidden_state = outputs.last_hidden_state
+            self._last_captured_hidden_states = outputs.hidden_states
+            logits = (
+                last_hidden_state
+                if self.lm_head is None
+                else self.lm_head(slice_logits_to_keep(last_hidden_state, logits_to_keep))
+            )
+        return last_hidden_state, logits
 
     @torch.no_grad()
     def initialize_weights(

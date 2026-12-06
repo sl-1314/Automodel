@@ -764,6 +764,13 @@ def apply_model_infrastructure(
         load_base_model=load_base_model,
         peft_config=peft_config,
     )
+    if (
+        getattr(model, "_nemo_prepare_model_owned_dtensors", None) is not None
+        and torch.distributed.is_available()
+        and torch.distributed.is_initialized()
+        and torch.distributed.get_world_size() > 1
+    ):
+        load_before_shard = False
 
     checkpoint_already_loaded = False
     if load_before_shard:

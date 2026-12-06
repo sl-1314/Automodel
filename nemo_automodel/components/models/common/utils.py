@@ -846,6 +846,7 @@ class BackendConfig:
     # Valid ONLY with fake_balanced_gate=True and fake_gate_noise=0.0 (enforced in
     # __post_init__), where that metadata is constant by construction. Default False.
     benchmark_static_routing: bool = False
+    aligned_mode: bool = False
     cuda_graph: CudaGraphConfig = field(default_factory=CudaGraphConfig)
 
     def __post_init__(self) -> None:

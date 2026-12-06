@@ -158,6 +158,7 @@ class LMHead(nn.Linear):
         *,
         logits_dtype: torch.dtype | None = None,
         logit_softcapping: float | None = None,
+        aligned_mode: bool = False,
         device: torch.device | str | None = None,
         dtype: torch.dtype | None = None,
     ) -> None:
@@ -169,12 +170,14 @@ class LMHead(nn.Linear):
             bias: Whether the head has a bias of shape [vocab].
             logits_dtype: Dtype of the logits. None keeps the weight's dtype, which autocast may lower.
             logit_softcapping: Cap ``c`` that applies ``c * tanh(logits / c)`` to the logits; None applies none.
+            aligned_mode: Use batch-invariant SGLang MM for bitwise-aligned logits.
             device: Device of the parameters.
             dtype: Dtype of the parameters.
         """
         super().__init__(in_features, out_features, bias=bias, device=device, dtype=dtype)
         self.logits_dtype = logits_dtype
         self.logit_softcapping = logit_softcapping
+        self.aligned_mode = aligned_mode
 
     def forward(self, input: torch.Tensor) -> torch.Tensor:
         """Project hidden states with the head's own weight.
@@ -204,14 +207,19 @@ class LMHead(nn.Linear):
             dtype follows the linear's compute (autocast) dtype. Inputs are not mutated.
         """
         compute_dtype = None if self.logits_dtype is None else torch.float32
-        logits = self.linear(input, weight, self.bias, logits_dtype=compute_dtype)
+        logits = self.linear(input, weight, self.bias, logits_dtype=compute_dtype, aligned_mode=self.aligned_mode)
         if self.logit_softcapping is not None:
             logits = self.logit_softcapping * torch.tanh(logits / self.logit_softcapping)
         return logits if self.logits_dtype is None else logits.to(self.logits_dtype)
 
     @staticmethod
     def linear(
-        input: torch.Tensor, weight: torch.Tensor, bias: torch.Tensor | None = None, *, logits_dtype: torch.dtype | None
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        *,
+        logits_dtype: torch.dtype | None,
+        aligned_mode: bool = False,
     ) -> torch.Tensor:
         """Project hidden states with a supplied weight and bias, without a softcap.
 
@@ -232,6 +240,10 @@ class LMHead(nn.Linear):
         if logits_dtype is None:
             if isinstance(weight, DTensor):  # tensor-parallel weight: compile-safe like TPLinear
                 return tp_linear_forward(input, weight, bias, mm_for_2d_compile=True)
+            if aligned_mode and input.is_cuda:
+                from nemo_automodel.components.models.qwen3_8_flash_next.aligned_ops import aligned_linear
+
+                return aligned_linear(input, weight, bias)
             return F.linear(input, weight, bias)
         if isinstance(input, DTensor):
             # The op's backward flattens the leading dimensions, which DTensor cannot do across a sharded one.

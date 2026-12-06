@@ -22,29 +22,10 @@ from nemo_automodel.components.distributed import ModelParallelizer
 
 
 class Qwen3_8_FlashNextModelParallelizer(ModelParallelizer):
-    """Reject dense FSDP2 for PLE checkpoints, which never binds the PLE owner group."""
+    """Apply dense FSDP2 for Qwen3.8-Flash-Next / Qwen4 checkpoints (including PLE owner-sharding)."""
 
     def _apply(self, model: nn.Module, device_mesh: DeviceMesh, **kwargs) -> nn.Module:
-        """Apply dense FSDP2, which the shared dispatch selects only for ``ep_size == 1``.
-
-        Only the MoE parallelizer (``ep_size > 1``) binds the PLE table's owner
-        group to the stage's data/context shard mesh. The check reads the
-        config rather than the stage's modules, so every pipeline stage raises
-        together instead of only the stage that holds the table.
-
-        Args:
-            model: Qwen3.8-Flash-Next model or pipeline stage.
-            device_mesh: Device mesh of the dense FSDP2 path.
-            **kwargs: Remaining arguments of ``ModelParallelizer._apply``.
-
-        Returns:
-            The parallelized model.
-        """
-        if model.config.text_config.ple_layer_ids:
-            raise ValueError(
-                "Qwen3.8-Flash-Next with PLE layers requires distributed.ep_size > 1: "
-                "only the MoE parallelizer binds the owner-sharded PLE table."
-            )
+        """Apply dense FSDP2 when ``ep_size == 1``, delegating PLE DTensor binding to ``ModelParallelizer``."""
         return super()._apply(model, device_mesh, **kwargs)
 
 

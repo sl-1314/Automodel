@@ -265,6 +265,7 @@ class Gate(nn.Module):
         self,
         config: MoEConfig,
         gate_precision: torch.dtype | None = None,
+        aligned_mode: bool = False,
     ):
         """
         Initializes the Gate module.
@@ -272,6 +273,7 @@ class Gate(nn.Module):
         Args:
             config (MoEConfig): Model configuration containing gating parameters.
             gate_precision (torch.dtype | None): Precision for gate computations (linear, softmax/sigmoid).
+            aligned_mode (bool): Use SGLang-aligned batch-invariant linear and moe_fused_gate.
         """
         super().__init__()
         self.dim = config.dim
@@ -289,6 +291,7 @@ class Gate(nn.Module):
         self.aux_loss_coeff = config.aux_loss_coeff
         self.norm_topk_prob = config.norm_topk_prob
         self.gate_precision = gate_precision
+        self.aligned_mode = aligned_mode
         # Score arithmetic always has a concrete dtype: an explicit
         # gate_precision wins, otherwise fp32 (the shared default of both
         # score branches). gate_precision itself stays tri-state because
@@ -568,6 +571,41 @@ class Gate(nn.Module):
             aux_loss: Scalar auxiliary load-balancing loss, or None.
         """
         original_dtype = x.dtype
+
+        if (
+            self.aligned_mode
+            and x.is_cuda
+            and self.score_func == "softmax"
+            and self.softmax_before_topk
+            and self.norm_topk_prob
+            and self.n_groups <= 1
+            and self.bias is None
+            and self.e_score_correction_bias is None
+        ):
+            from nemo_automodel.components.models.qwen3_8_flash_next.aligned_ops import aligned_linear, aligned_moe_gate
+
+            weights, indices = aligned_moe_gate(x, self.weight, self.topk)
+            if self.router_replay is not None:
+                replayed = replay_selection(self.router_replay, indices)
+                if replayed is not indices:
+                    logits = aligned_linear(x, self.weight).float()
+                    probs = torch.softmax(logits, dim=-1)
+                    sel = probs.gather(1, replayed.long())
+                    weights = sel / sel.sum(dim=-1, keepdim=True)
+                    indices = replayed
+            if self.route_scale != 1.0:
+                weights = weights * self.route_scale
+            aux_loss = None
+            if self.aux_loss_coeff > 0 or self._track_load_balance or (self.bias_update_factor > 0 and self.training):
+                expert_load = self._compute_expert_load(indices.long(), token_mask)
+                if self._track_load_balance:
+                    self._last_expert_load = expert_load.detach()
+                if self.aux_loss_coeff > 0 and self.training:
+                    logits = aligned_linear(x, self.weight).float()
+                    orig_scores = torch.softmax(logits, dim=-1)
+                    aux_loss = self._compute_aux_loss(orig_scores, expert_load, token_mask, cp_mesh)
+                    weights = MoEAuxLossAutoScaler.apply(weights, self.aux_loss_coeff * aux_loss)
+            return weights.float(), indices, aux_loss
 
         if self.gate_precision is not None:
             x_compute = x.to(dtype=self.gate_precision)
@@ -852,6 +890,7 @@ class MoE(nn.Module):
         """
         super().__init__()
         self.backend = backend
+        self.aligned_mode = bool(getattr(backend, "aligned_mode", False))
         self.dim = config.dim
         self.n_routed_experts = config.n_routed_experts
         self.n_activated_experts = config.n_activated_experts
@@ -859,9 +898,11 @@ class MoE(nn.Module):
         if backend.fake_balanced_gate:
             self.gate = FakeBalancedGate(config, noise=backend.fake_gate_noise)
         else:
-            self.gate = Gate(config, gate_precision=backend.gate_precision)
+            self.gate = Gate(config, gate_precision=backend.gate_precision, aligned_mode=self.aligned_mode)
             self.gate.use_routing_core = "moe_router" in backend.cuda_graph.modules
-        if backend.dispatcher == "mok":
+        if self.aligned_mode:
+            self.experts = GroupedExperts(config, backend=backend)
+        elif backend.dispatcher == "mok":
             world_size = get_world_size_safe()
             if world_size % 4 != 0:
                 raise ValueError(f"dispatcher='mok' requires world size to be divisible by 4; got {world_size}")
@@ -1007,7 +1048,7 @@ class MoE(nn.Module):
             z = None
             shared_stream = None
             if self.shared_experts is not None:
-                if self.backend.shared_expert_overlap and x.is_cuda:
+                if self.backend.shared_expert_overlap and x.is_cuda and not self.aligned_mode:
                     z, shared_stream = self._shared_experts_on_side_stream(x)
                 else:
                     z = self._shared_expert_output(x)
@@ -1030,6 +1071,18 @@ class MoE(nn.Module):
 
     def _shared_expert_output(self, x: torch.Tensor) -> torch.Tensor:
         """Shared-expert output for ``x``, gated by ``shared_expert_gate`` when the model has one."""
+        if self.aligned_mode and x.is_cuda and self.shared_experts.is_gated and self.shared_experts.swiglu_limit <= 0.0:
+            from nemo_automodel.components.models.qwen3_8_flash_next.aligned_ops import (
+                aligned_linear,
+                aligned_silu_and_mul,
+            )
+
+            sh_gu = torch.cat([self.shared_experts.gate_proj.weight, self.shared_experts.up_proj.weight], dim=0)
+            sh_act = aligned_silu_and_mul(aligned_linear(x, sh_gu))
+            z = aligned_linear(sh_act, self.shared_experts.down_proj.weight)
+            if self.shared_expert_gate is not None:
+                z = torch.sigmoid(aligned_linear(x, self.shared_expert_gate.weight)) * z
+            return z
         z = self.shared_experts(x)
         if self.shared_expert_gate is not None:
             z = torch.nn.functional.sigmoid(self.shared_expert_gate(x)) * z

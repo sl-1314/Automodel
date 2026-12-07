@@ -402,7 +402,7 @@ if TRITON_AVAILABLE:
         kHalfL2eLo: tl.constexpr = 0.5 * 1.925963033500011e-08
 
         nx = tl.maximum(-tl.abs(x), -500.0)
-        n_shift = nx * kHalfL2e + 12582912.0
+        n_shift = libdevice.fma(nx, kHalfL2e, 12582912.0)
         n = n_shift - 12582912.0
         f = libdevice.fma(nx, kHalfL2eLo, libdevice.fma(nx, kHalfL2e, -n))
         fl2 = f * loge2
@@ -438,6 +438,12 @@ if TRITON_AVAILABLE:
             "sqrt.approx.ftz.f32 $0, $1;", "=f,f", [arg], dtype=tl.float32, is_pure=True, pack=1
         )
         return sq * tl.where(pos, 1.0, w)
+
+    @triton.jit
+    def _div_full_f32(a, b):
+        return tl.inline_asm_elementwise(
+            "div.full.f32 $0, $1, $2;", "=f,f,f", [a, b], dtype=tl.float32, is_pure=True, pack=1
+        )
 
     @triton.jit
     def _load_act_replay(
@@ -494,12 +500,20 @@ if TRITON_AVAILABLE:
             else:
                 rsum = ((a0 + a1) + (a2 + a3)) + (a4 + a5)
             norm = tl.where(rsum > 0.0, rsum, 1.0)
-            a0 = a0 / norm
-            a1 = a1 / norm
-            a2 = a2 / norm
-            a3 = a3 / norm
-            a4 = a4 / norm
-            a5 = a5 / norm
+            if USE_WARP_MATH:
+                a0 = _div_full_f32(a0, norm)
+                a1 = _div_full_f32(a1, norm)
+                a2 = _div_full_f32(a2, norm)
+                a3 = _div_full_f32(a3, norm)
+                a4 = _div_full_f32(a4, norm)
+                a5 = _div_full_f32(a5, norm)
+            else:
+                a0 = a0 / norm
+                a1 = a1 / norm
+                a2 = a2 / norm
+                a3 = a3 / norm
+                a4 = a4 / norm
+                a5 = a5 / norm
 
         tl.store(out_w_ptr + m * stride_wm + 0 * stride_wk, a0, mask=mask_m)
         tl.store(out_w_ptr + m * stride_wm + 1 * stride_wk, a1, mask=mask_m)
@@ -544,14 +558,24 @@ if TRITON_AVAILABLE:
             else:
                 rsum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7))
             norm = tl.where(rsum > 0.0, rsum, 1.0)
-            a0 = a0 / norm
-            a1 = a1 / norm
-            a2 = a2 / norm
-            a3 = a3 / norm
-            a4 = a4 / norm
-            a5 = a5 / norm
-            a6 = a6 / norm
-            a7 = a7 / norm
+            if USE_WARP_MATH:
+                a0 = _div_full_f32(a0, norm)
+                a1 = _div_full_f32(a1, norm)
+                a2 = _div_full_f32(a2, norm)
+                a3 = _div_full_f32(a3, norm)
+                a4 = _div_full_f32(a4, norm)
+                a5 = _div_full_f32(a5, norm)
+                a6 = _div_full_f32(a6, norm)
+                a7 = _div_full_f32(a7, norm)
+            else:
+                a0 = a0 / norm
+                a1 = a1 / norm
+                a2 = a2 / norm
+                a3 = a3 / norm
+                a4 = a4 / norm
+                a5 = a5 / norm
+                a6 = a6 / norm
+                a7 = a7 / norm
 
         tl.store(out_w_ptr + m * stride_wm + 0 * stride_wk, a0, mask=mask_m)
         tl.store(out_w_ptr + m * stride_wm + 1 * stride_wk, a1, mask=mask_m)
@@ -600,6 +624,7 @@ def _replay_sqrtsoftplus_weights(
             USE_WARP_MATH=bool(use_warp),
             LINEAR4_SUM=bool(linear4_sum),
             SQRTSOFTPLUS_LOG1P=bool(sqrtsoftplus_log1p),
+            enable_fp_fusion=not bool(use_warp),
         )
         return weights
 

@@ -804,6 +804,7 @@ class BackendConfig:
     fake_gate_noise: float = 0.0
     enable_hf_state_dict_adapter: bool = True
     enable_fsdp_optimizations: bool = False
+    kv_fp4_quant: bool = False
     te_fp8: TEFp8Config | None = None
     te_nvfp4: TENvfp4Config | None = None
     gate_precision: str | torch.dtype | None = None

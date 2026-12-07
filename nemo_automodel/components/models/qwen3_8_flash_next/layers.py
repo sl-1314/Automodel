@@ -43,6 +43,7 @@ from nemo_automodel.components.models.qwen3_8_flash_next.cp import (
     qwen3_8_flash_next_cp_all_gather,
 )
 from nemo_automodel.components.models.qwen3_8_flash_next.flex_qsa import build_flex_qsa_mask
+from nemo_automodel.components.models.qwen3_8_flash_next.fp4_fake_quant import fake_quant_compressed_kv
 from nemo_automodel.components.models.qwen3_8_flash_next.qsa import (
     QSARouteSelection,
     Qwen3_8_FlashNextQSAIndexer,
@@ -650,6 +651,7 @@ class Qwen3_8_FlashNextQSAAttention(Qwen3NextAttention):
         if backend.attn == "cudnn" and (self.indexer.compress_ratio != 4 or self.indexer.token_budget > 2048):
             raise ValueError("cuDNN QSA requires indexer_compress_ratio=4 and indexer_budget<=2048")
         self.reuse_routes_on_recompute = bool(getattr(config, "qsa_reuse_routes_on_recompute", True))
+        self.kv_fp4_quant = bool(getattr(backend, "kv_fp4_quant", False))
 
     def setup_cp_attention(self, cp_mesh: DeviceMesh) -> None:
         """Install the contiguous CP mesh used for QSA K/V exchange."""
@@ -748,6 +750,9 @@ class Qwen3_8_FlashNextQSAAttention(Qwen3NextAttention):
             format="bshd",
             rope_fusion=False,
         )
+        if self.kv_fp4_quant:
+            key = fake_quant_compressed_kv(key)
+            value = fake_quant_compressed_kv(value)
         if cp_context is not None:
             key = qwen3_8_flash_next_cp_all_gather(key, cp_context, sequence_dim=1, differentiable=True)
             value = qwen3_8_flash_next_cp_all_gather(value, cp_context, sequence_dim=1, differentiable=True)

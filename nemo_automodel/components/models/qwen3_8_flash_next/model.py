@@ -229,9 +229,10 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
                         "torch.distributed initialization so its rows are owner-sharded. "
                         "Pass an explicit tiny engram_table_config only for a single-rank test."
                     )
+                table_dtype = torch.float8_e4m3fn if backend.fp8_native else self.model_dtype
                 table = table_config.build(
                     process_group=engram_process_group,
-                    dtype=self.model_dtype,
+                    dtype=table_dtype,
                     # The owner group is the FSDP mesh of the pipeline stage that
                     # holds this layer; the parallelizer binds it.
                     bind_owner_group_later=engram_process_group is None and distributed,
@@ -730,6 +731,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
                 dtype=dtype,
                 pretrained_model_name_or_path=getattr(config, "_name_or_path", None)
                 or getattr(config, "name_or_path", None),
+                model=self,
             )
 
     def get_input_embeddings(self) -> nn.Module:
@@ -765,11 +767,12 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             because the model consumes their local shards directly.
         """
         parameters: set[nn.Parameter] = set()
+        owner_mesh = fsdp_mesh._flatten() if fsdp_mesh.ndim > 1 else fsdp_mesh
         for layer in self.model.language_model.layers.values():
             if layer.ple is None:
                 continue
             table = layer.ple.ple_embedding.ngram_embedding
-            parameter = table.parallelize_weight(fsdp_mesh)
+            parameter = table.parallelize_weight(owner_mesh)
             if id(parameter) not in {id(registered) for registered in self.parameters()}:
                 raise RuntimeError("The parallelized Engram DTensor is not registered on the Qwen3.8-Flash-Next model")
             parameters.add(parameter)

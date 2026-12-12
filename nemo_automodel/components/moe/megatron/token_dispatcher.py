@@ -165,6 +165,7 @@ class _DeepepManager(_DispatchManager):
         num_local_experts: int | None = None,
         router_dtype: str | None = None,
         moe_router_expert_pad_multiple: int | None = None,
+        fp8_dispatch: bool = False,
         _dispatch_fn=None,
         _combine_fn=None,
     ):
@@ -176,6 +177,7 @@ class _DeepepManager(_DispatchManager):
         self.num_local_experts = num_local_experts
         self.router_dtype = router_dtype
         self.moe_router_expert_pad_multiple = moe_router_expert_pad_multiple
+        self.fp8_dispatch = fp8_dispatch
 
         # Initialize per-dispatch state; dispatch and permutation fill it,
         # and combine releases the remaining state.
@@ -219,6 +221,12 @@ class _DeepepManager(_DispatchManager):
                 # TODO: remove this
                 pass
             self.token_probs = self.token_probs.float()  # downcast or upcast
+        dispatch_kwargs = dict(
+            async_finish=async_finish,
+            allocate_on_comm_stream=allocate_on_comm_stream,
+        )
+        if self.fp8_dispatch:
+            dispatch_kwargs["fp8_dispatch"] = True
         (
             hidden_states,
             dispatched_indices,
@@ -231,8 +239,7 @@ class _DeepepManager(_DispatchManager):
             self.token_probs,
             self.num_experts,
             self.group,
-            async_finish=async_finish,
-            allocate_on_comm_stream=allocate_on_comm_stream,
+            **dispatch_kwargs,
         )
         self.handle = handle
         self.tokens_per_expert = num_tokens_per_expert
@@ -1074,6 +1081,9 @@ class TokenDispatcherConfig:
     moe_deepep_async_dispatch: bool = False
     """Use asynchronous DeepEP/UCCL-EP dispatch/combine and communication-stream allocations."""
 
+    moe_deepep_fp8_dispatch: bool = False
+    """Quantize activations to 1x128 FP8 before DeepEP dispatch and dequantize on receive."""
+
     moe_benchmark_static_routing: bool = False
     """Benchmark-only (mirrors BackendConfig.benchmark_static_routing, validated there):
     routing is forced-balanced with no noise, so every dispatch permutes the same token
@@ -1177,7 +1187,10 @@ class MoEFlexTokenDispatcher:
                         num_local_experts=self.num_local_experts,
                         router_dtype=self.config.moe_router_dtype,
                         moe_router_expert_pad_multiple=self.config.moe_router_expert_pad_multiple,
+                        fp8_dispatch=self.config.moe_deepep_fp8_dispatch,
                     )
+                else:
+                    MoEFlexTokenDispatcher.shared_deepep_manager.fp8_dispatch = self.config.moe_deepep_fp8_dispatch
                 self._comm_manager = MoEFlexTokenDispatcher.shared_deepep_manager
             else:
                 self._comm_manager = _DeepepManager(
@@ -1189,6 +1202,7 @@ class MoEFlexTokenDispatcher:
                     num_local_experts=self.num_local_experts,
                     router_dtype=self.config.moe_router_dtype,
                     moe_router_expert_pad_multiple=self.config.moe_router_expert_pad_multiple,
+                    fp8_dispatch=self.config.moe_deepep_fp8_dispatch,
                 )
         elif backend == "hybridep":
             if self.config.moe_share_token_dispatcher:

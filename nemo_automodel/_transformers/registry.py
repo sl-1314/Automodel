@@ -551,6 +551,8 @@ _CUSTOM_CONFIG_REGISTRATIONS: Dict[str, Tuple[str, str]] = {
         "Qwen3_8_FlashNextLegacyTextConfig",
     ),
     "qwen4_moe": ("nemo_automodel.components.models.qwen3_8_flash_next.config", "Qwen4MoeConfig"),
+    "qwen4_moe_text": ("nemo_automodel.components.models.qwen3_8_flash_next.config", "Qwen4MoeTextConfig"),
+    "qwen4_moe_vision": ("nemo_automodel.components.models.qwen3_8_flash_next.config", "Qwen4MoeVisionConfig"),
     # Step-3.5 and Step-3.7 share this text backbone config, including MTP metadata.
     "step3p5": ("nemo_automodel.components.models.step3p7.configuration_step3p7", "Step3p7TextConfig"),
     "step3p5v": ("nemo_automodel.components.models.step3p7.configuration_step3p7", "Step3p5VConfig"),

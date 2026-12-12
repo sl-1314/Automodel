@@ -248,7 +248,11 @@ def _should_dequantize_base_checkpoint(model: nn.Module, requested: bool | None)
     if requested is False:
         return False
 
-    quantization_config = getattr(getattr(unwrap_ddp_model(model), "config", None), "quantization_config", None)
+    unwrapped = unwrap_ddp_model(model)
+    if requested is None and getattr(getattr(unwrapped, "backend", None), "fp8_native", False):
+        return False
+
+    quantization_config = getattr(getattr(unwrapped, "config", None), "quantization_config", None)
     if isinstance(quantization_config, dict):
         quantization_method = quantization_config.get("quant_method")
     else:
@@ -816,13 +820,16 @@ class Checkpointer:
         state_dict = model_state.state_dict()
 
         # Convert to HF format if using custom model implementations.
+        save_adapter = getattr(unwrap_ddp_model(model_state.model[0]), "state_dict_adapter", None)
+        quantization_export = bool(getattr(save_adapter, "exports_quantized_hf", False))
         state_dict = _maybe_adapt_state_dict_to_hf(
             model_state.model[0],
             state_dict,
-            quantization=False,
+            quantization=quantization_export,
             device_mesh=self.moe_mesh,
             v4_compatible=self.config.v4_compatible,
             legacy_paramwrapper_layout=self.config.legacy_paramwrapper_layout,
+            include_fp8_masters=not should_write_consolidated,
         )
         if self.config.model_save_format == SerializationFormat.SAFETENSORS:
             # Module metadata (e.g. Transformer Engine state) is not part of HF weights.
@@ -1353,6 +1360,8 @@ class Checkpointer:
             quantization=should_dequantize_base_checkpoint,
             device_mesh=self.moe_mesh,
             for_checkpoint_load=True,
+            is_init_step=is_init_step,
+            include_fp8_masters=not is_init_step,
         )
         destinations_ready = time.monotonic()
         requested_bytes = sum(

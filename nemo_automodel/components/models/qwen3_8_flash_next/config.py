@@ -359,15 +359,18 @@ class Qwen3_8_FlashNextConfig(PretrainedConfig):
             dict(kwargs) if text_config is None and "hidden_size" in kwargs and "num_hidden_layers" in kwargs else {}
         )
 
+        vision_cls = self.sub_configs["vision_config"]
+        text_cls = self.sub_configs["text_config"]
+
         if isinstance(vision_config, dict):
-            vision_config = Qwen3_8_FlashNextVisionConfig(**vision_config)
+            vision_config = vision_cls(**vision_config)
         elif vision_config is None:
-            vision_config = Qwen3_8_FlashNextVisionConfig()
+            vision_config = vision_cls()
 
         if isinstance(text_config, dict):
-            text_config = Qwen3_8_FlashNextTextConfig(**text_config)
+            text_config = text_cls(**text_config)
         elif text_config is None:
-            text_config = Qwen3_8_FlashNextTextConfig(**text_kwargs)
+            text_config = text_cls(**text_kwargs)
 
         self.text_config = text_config
         self.vision_config = vision_config
@@ -414,6 +417,20 @@ class Qwen3_8_FlashNextLegacyConfig(Qwen3_8_FlashNextConfig):
         super().__init__(**kwargs)
 
 
+class Qwen4MoeTextConfig(Qwen3_8_FlashNextTextConfig):
+    """Text config for Qwen4 MoE checkpoints (preserves ``qwen4_moe_text`` on HF export)."""
+
+    model_type = "qwen4_moe_text"
+    __init__ = Qwen3_8_FlashNextTextConfig.__init__
+
+
+class Qwen4MoeVisionConfig(Qwen3_8_FlashNextVisionConfig):
+    """Vision config for Qwen4 MoE checkpoints (preserves ``qwen4_moe_vision`` on HF export)."""
+
+    model_type = "qwen4_moe_vision"
+    __init__ = Qwen3_8_FlashNextVisionConfig.__init__
+
+
 class Qwen4MoeConfig(Qwen3_8_FlashNextConfig):
     """Config for Qwen4 MoE checkpoints such as Qwen4-35B-A3B.
 
@@ -423,6 +440,7 @@ class Qwen4MoeConfig(Qwen3_8_FlashNextConfig):
     """
 
     model_type = "qwen4_moe"
+    sub_configs = {"text_config": Qwen4MoeTextConfig, "vision_config": Qwen4MoeVisionConfig}
 
     # ``PreTrainedConfig.__init_subclass__`` generates a constructor for a subclass
     # that defines none, and the generated one skips the parent's sub-config conversion.

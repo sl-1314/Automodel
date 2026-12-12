@@ -333,12 +333,21 @@ class FusedDispatch(torch.autograd.Function):
         group,
         async_finish=False,
         allocate_on_comm_stream=False,
+        fp8_dispatch=False,
     ):
         """Forward pass of fused dispatch."""
         previous_event = None
         if async_finish:
             previous_event = EventOverlap(EventHandle())
         buffer = get_buffer(group, get_hidden_bytes(x))
+
+        use_fp8 = bool(fp8_dispatch and x.dtype == torch.bfloat16 and x.size(1) % 128 == 0 and x.numel() > 0)
+        if use_fp8:
+            from nemo_automodel.components.moe.deep_gemm_fp8 import dequantize_per_token_1x128, quantize_per_token_1x128
+
+            dispatch_payload = quantize_per_token_1x128(x)
+        else:
+            dispatch_payload = x
 
         # Activation-checkpoint replay: reuse the layout this dispatch computed
         # on the original forward instead of recomputing it. Cached-mode dispatch
@@ -349,7 +358,7 @@ class FusedDispatch(torch.autograd.Function):
             if replayed is not None:
                 cached_handle, recv_token_indices, recv_token_probs, tokens_per_expert = replayed
                 recv_x, _, _, _, _, after_event_overlap = buffer.dispatch(
-                    x,
+                    dispatch_payload,
                     handle=cached_handle,
                     previous_event=previous_event,
                     async_finish=async_finish,
@@ -357,6 +366,8 @@ class FusedDispatch(torch.autograd.Function):
                 )
                 if async_finish:
                     after_event_overlap.current_stream_wait()
+                if use_fp8:
+                    recv_x = dequantize_per_token_1x128(recv_x[0], recv_x[1], x.dtype)
                 ctx.group = group
                 ctx.handle = cached_handle
                 ctx.async_finish = async_finish
@@ -389,7 +400,7 @@ class FusedDispatch(torch.autograd.Function):
             handle,
             after_event_overlap,
         ) = buffer.dispatch(
-            x,
+            dispatch_payload,
             topk_idx=token_indices,
             topk_weights=token_probs,  # DeepEP only supports float32 probs
             num_tokens_per_rank=num_tokens_per_rank,
@@ -404,6 +415,9 @@ class FusedDispatch(torch.autograd.Function):
         # Make sure current stream is synchronized
         if async_finish:
             after_event_overlap.current_stream_wait()
+
+        if use_fp8:
+            recv_x = dequantize_per_token_1x128(recv_x[0], recv_x[1], x.dtype)
 
         # Save for backward
         ctx.group = group
@@ -445,7 +459,7 @@ class FusedDispatch(torch.autograd.Function):
         # Make sure current stream is synchronized
         if ctx.async_finish:
             after_event.current_stream_wait()
-        return grad_x, None, grad_token_probs, None, None, None, None
+        return grad_x, None, grad_token_probs, None, None, None, None, None
 
 
 class FusedCombine(torch.autograd.Function):
@@ -505,6 +519,7 @@ if HAVE_DEEP_EP:
         group,
         async_finish=False,
         allocate_on_comm_stream=False,
+        fp8_dispatch=False,
     ):
         """Perform fused dispatch operation if deep_ep is available.
 
@@ -527,6 +542,7 @@ if HAVE_DEEP_EP:
             group,
             async_finish,
             allocate_on_comm_stream,
+            fp8_dispatch,
         )
 
     def fused_combine(x, group, handle, async_finish=False, allocate_on_comm_stream=False):

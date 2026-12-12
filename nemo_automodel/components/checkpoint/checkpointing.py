@@ -1350,6 +1350,15 @@ class Checkpointer:
             model_path, reader_key_mapping, is_init_step=is_init_step, is_safetensors=is_safetensors
         )
 
+        adapter = getattr(unwrap_ddp_model(model_state.model[0]), "state_dict_adapter", None)
+        checkpoint_metadata = {}
+        checkpoint_metadata_keys: set[str] = set()
+        include_fp8_masters = not is_init_step
+        if include_fp8_masters and getattr(adapter, "fp8_native", False):
+            checkpoint_metadata = _get_checkpoint_metadata(model_path, storage_reader).state_dict_metadata
+            checkpoint_metadata_keys = set(checkpoint_metadata)
+            include_fp8_masters = any(key.endswith(".master_weight") for key in checkpoint_metadata_keys)
+
         # MoE adapters return views into model storage; DCP writes safetensors
         # data straight through them and from_hf skips the rebuild.
         state_dict = _maybe_adapt_state_dict_to_hf(
@@ -1361,7 +1370,7 @@ class Checkpointer:
             device_mesh=self.moe_mesh,
             for_checkpoint_load=True,
             is_init_step=is_init_step,
-            include_fp8_masters=not is_init_step,
+            include_fp8_masters=include_fp8_masters,
         )
         destinations_ready = time.monotonic()
         requested_bytes = sum(
@@ -1378,11 +1387,8 @@ class Checkpointer:
             and isinstance(lm_head_param_name, str)
             and lm_head_param_name in state_dict
         )
-        adapter = getattr(unwrap_ddp_model(model_state.model[0]), "state_dict_adapter", None)
         checkpoint_key_aliases = dict(getattr(adapter, "checkpoint_key_aliases", {}))
         applied_key_aliases: dict[str, str] = {}
-        checkpoint_metadata = {}
-        checkpoint_metadata_keys: set[str] = set()
         extra_state_keys = sorted(key for key in state_dict if key.endswith("_extra_state"))
         preserved_extra_state = {}
         shared_parameter_names = (
@@ -1393,7 +1399,7 @@ class Checkpointer:
             if is_init_step and uses_standard_hf_state_dict and not allow_checkpoint_key_subset
             else []
         )
-        if (
+        if not checkpoint_metadata and (
             should_try_tied_lm_head_compat
             or allow_checkpoint_key_subset
             or extra_state_keys

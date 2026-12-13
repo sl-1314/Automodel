@@ -930,7 +930,7 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
                 pad = torch.zeros(pad_shape, dtype=local_tensor.dtype, device=local_tensor.device)
                 local_padded = torch.cat([local_tensor, pad], dim=0)
             else:
-                local_padded = local_tensor
+                local_padded = local_tensor.contiguous()
             gathered = [torch.empty_like(local_padded) for _ in range(ep_size)]
             dist.all_gather(gathered, local_padded, group=ep_group)
             gathered = [g[:n] for g, n in zip(gathered, gathered_lens)]

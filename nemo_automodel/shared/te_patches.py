@@ -345,6 +345,7 @@ class _FusedAdamGroupPlan:
         "f16_m",
         "f16_v",
         "f16_master",
+        "f16_master_objs",
         "f32_params",
         "f32_m",
         "f32_v",
@@ -360,22 +361,46 @@ class _FusedAdamGroupPlan:
         self.f16_m: list = []
         self.f16_v: list = []
         self.f16_master: list = []
+        self.f16_master_objs: list = []
         self.f32_params: list = []
         self.f32_m: list = []
         self.f32_v: list = []
         self.has_fp16 = False
         self.has_bf16 = False
 
-    def still_valid(self, group: dict) -> bool:
-        """True when the group's parameters and gradient presence match the plan."""
+    def still_valid(self, group: dict, optimizer_state: dict) -> bool:
+        """True when the group's parameters, gradient presence, and state tensors match the plan."""
         params = group["params"]
         if params is not self.params or len(params) != self.n_params:
             return False
-        for param in self.f16_params:
+        for param, exp_avg, exp_avg_sq in zip(self.f16_params, self.f16_m, self.f16_v):
             if param.grad is None:
                 return False
-        for param in self.f32_params:
+            st = optimizer_state.get(param)
+            if not st:
+                return False
+            st_m = st.get("exp_avg")
+            st_v = st.get("exp_avg_sq")
+            if (st_m._local_tensor if hasattr(st_m, "_local_tensor") else st_m) is not exp_avg:
+                return False
+            if (st_v._local_tensor if hasattr(st_v, "_local_tensor") else st_v) is not exp_avg_sq:
+                return False
+        if self.f16_master_objs:
+            for param, mast_obj in zip(self.f16_params, self.f16_master_objs):
+                st_mast = optimizer_state[param].get("master_param")
+                if (st_mast._local_tensor if hasattr(st_mast, "_local_tensor") else st_mast) is not mast_obj:
+                    return False
+        for param, exp_avg, exp_avg_sq in zip(self.f32_params, self.f32_m, self.f32_v):
             if param.grad is None:
+                return False
+            st = optimizer_state.get(param)
+            if not st:
+                return False
+            st_m = st.get("exp_avg")
+            st_v = st.get("exp_avg_sq")
+            if (st_m._local_tensor if hasattr(st_m, "_local_tensor") else st_m) is not exp_avg:
+                return False
+            if (st_v._local_tensor if hasattr(st_v, "_local_tensor") else st_v) is not exp_avg_sq:
                 return False
         for param in self.skipped:
             if param.grad is not None:
@@ -476,7 +501,9 @@ def _apply_fused_adam_cached_lists_patch() -> None:
                 if optimizer.master_weights:
                     if "master_param" not in state or not state_supported(optimizer, "master_param"):
                         return _FUSED_ADAM_NO_PLAN
-                    plan.f16_master.append(local_tensor(state["master_param"]).data)
+                    mast_obj = local_tensor(state["master_param"])
+                    plan.f16_master_objs.append(mast_obj)
+                    plan.f16_master.append(mast_obj.data)
                 plan.has_fp16 = plan.has_fp16 or param.dtype == torch.float16
                 plan.has_bf16 = plan.has_bf16 or param.dtype == torch.bfloat16
                 plan.f16_params.append(param)
@@ -520,7 +547,7 @@ def _apply_fused_adam_cached_lists_patch() -> None:
             plan = plans[index]
             if plan is _FUSED_ADAM_NO_PLAN:
                 return original_step(self, closure, grad_scaler)  # remembered verdict: no walk
-            if plan is None or not plan.still_valid(group):
+            if plan is None or not plan.still_valid(group, self.state):
                 plan = build_plan(self, group)
                 plans[index] = plan
                 if plan is None or plan is _FUSED_ADAM_NO_PLAN:

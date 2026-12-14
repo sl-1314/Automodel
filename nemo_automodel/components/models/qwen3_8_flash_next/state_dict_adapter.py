@@ -47,18 +47,36 @@ from nemo_automodel.components.moe import state_dict_utils
 from nemo_automodel.components.moe.experts import dequantize_block_fp8_3d
 from nemo_automodel.components.moe.layers import MoEConfig
 
+_MTP_HF_TO_NATIVE_PREFIX = {
+    "mtp.fc_embedding.": "mtp.layers.0.fc_embedding.",
+    "mtp.fc_hidden.": "mtp.layers.0.fc_hidden.",
+    "mtp.hyper_connection_mixer.": "mtp.layers.0.hyper_connection_mixer.",
+}
+_MTP_NATIVE_TO_HF_PREFIX = {native: hf for hf, native in _MTP_HF_TO_NATIVE_PREFIX.items()}
+
+
+def _replace_prefix(key: str, prefixes: dict[str, str]) -> str:
+    for old, new in prefixes.items():
+        if key.startswith(old):
+            return new + key[len(old) :]
+    return key
+
+
 _NATIVE_FP8_EXPERT_KEY_RE = re.compile(
-    r"^((?:model\.)?(?:language_model\.)?layers\.(\d+)\.mlp\.experts)\."
+    r"^(((?:model\.)?(?:language_model\.)?|mtp\.)layers\.(\d+)\.mlp\.experts)\."
     r"(gate_and_up_projs|down_projs)(_fp8|_scale_inv)?$"
 )
 _HF_FP8_EXPERT_WEIGHT_RE = re.compile(
-    r"^(?:model\.)?(?:language_model\.)?layers\.\d+\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.weight$"
+    r"^(?:(?:model\.)?(?:language_model\.)?|mtp\.)layers\.\d+\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.weight$"
 )
 _HF_FP8_EXPERT_SCALE_RE = re.compile(
-    r"^(?:model\.)?(?:language_model\.)?layers\.\d+\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.weight_scale_inv$"
+    r"^(?:(?:model\.)?(?:language_model\.)?|mtp\.)layers\.\d+\.mlp\.experts\.\d+\.(?:gate_proj|up_proj|down_proj)\.weight_scale_inv$"
 )
 _DCP_FP8_MASTER_KEY_RE = re.compile(
-    r"^((?:model\.)?(?:language_model\.)?layers\.(\d+)\.mlp\.experts)\.(gate_and_up_projs|down_projs)\.master_weight$"
+    r"^(((?:model\.)?(?:language_model\.)?|mtp\.)layers\.(\d+)\.mlp\.experts)\.(gate_and_up_projs|down_projs)\.master_weight$"
+)
+_MTP_SPLIT_FP8_EXPERT_PARAM = re.compile(
+    r"mtp\.layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight(?P<scale>_scale_inv)?$"
 )
 
 
@@ -93,6 +111,8 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
         dtype: torch.dtype = torch.bfloat16,
         pretrained_model_name_or_path: str | None = None,
         model: Any | None = None,
+        *,
+        load_mtp: bool = False,
     ) -> None:
         super().__init__(
             config=config,
@@ -105,6 +125,7 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
         )
         self.engram_table = engram_table
         self._model = model
+        self.load_mtp = load_mtp
         self.fp8_native = bool(getattr(backend, "fp8_native", False))
         self.fp8_keep_master_weights = bool(getattr(backend, "fp8_keep_master_weights", True))
         self.exports_quantized_hf = self.fp8_native
@@ -154,7 +175,7 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
         m = _NATIVE_FP8_EXPERT_KEY_RE.match(fqn)
         if m is None:
             return None
-        expert_prefix, _, base_proj, suffix = m.groups()
+        expert_prefix, _, _, base_proj, suffix = m.groups()
         if suffix is None:
             if include_masters:
                 return [(f"{expert_prefix}.{base_proj}.master_weight", tensor)]
@@ -186,7 +207,7 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
         """Return the rank-independent global HF key set without gathering PLE."""
         keys: list[str] = []
         for fqn, tensor in state_dict.items():
-            if fqn.startswith("mtp.") or re.match(r".*_extra_state.*", fqn):
+            if (fqn.startswith("mtp.") and not self.load_mtp) or re.match(r".*_extra_state.*", fqn):
                 continue
             if fqn == self._table_native_key:
                 keys.extend(
@@ -260,7 +281,7 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
 
     def convert_single_tensor_to_hf(self, fqn: str, tensor: Any, **kwargs: Any) -> list[tuple[str, Any]]:
         """Convert one native tensor, specializing PLE, FP8 MoE, and MTP entries."""
-        if fqn.startswith("mtp."):
+        if fqn.startswith("mtp.") and not self.load_mtp:
             return []
         for_checkpoint_load = self._for_checkpoint_load or bool(kwargs.get("for_checkpoint_load", False))
         is_init_step = self._is_init_step if self._for_checkpoint_load else bool(kwargs.get("is_init_step", True))
@@ -307,7 +328,7 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
                     )
                     return expanded if expanded is not None else []
                 # Loading a BF16 grouped checkpoint into fp8_native=True:
-                expert_prefix, _, base_proj, suffix = m.groups()
+                expert_prefix, _, _, base_proj, suffix = m.groups()
                 if suffix == "_scale_inv":
                     return []
                 if suffix == "_fp8":
@@ -335,13 +356,21 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
                             device=tensor.device,
                         )
                     self._bf16_expert_staging[master_fqn] = staging
-                    return super().convert_single_tensor_to_hf(
-                        master_fqn, staging, **{**kwargs, "quantization": False}
-                    )
-                return super().convert_single_tensor_to_hf(fqn, tensor, **{**kwargs, "quantization": False})
+                    return [
+                        (_replace_prefix(key, _MTP_NATIVE_TO_HF_PREFIX), value)
+                        for key, value in super().convert_single_tensor_to_hf(
+                            master_fqn, staging, **{**kwargs, "quantization": False}
+                        )
+                    ]
+                return [
+                    (_replace_prefix(key, _MTP_NATIVE_TO_HF_PREFIX), value)
+                    for key, value in super().convert_single_tensor_to_hf(fqn, tensor, **{**kwargs, "quantization": False})
+                ]
 
         # Fallback: non-fp8_native path (keep float32 scales when dequantizing FP8 checkpoints)
         res = super().convert_single_tensor_to_hf(fqn, tensor, **kwargs)
+        if fqn.startswith("mtp."):
+            res = [(_replace_prefix(key, _MTP_NATIVE_TO_HF_PREFIX), value) for key, value in res]
         if kwargs.get("quantization", False) and not self.fp8_native:
             res = [
                 (k, v.to(torch.float32) if k.endswith(".weight_scale_inv") and v.dtype != torch.float32 else v)
@@ -354,10 +383,20 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
         if self._model is None or not self.fp8_keep_master_weights:
             return
         lm = getattr(getattr(self._model, "model", self._model), "language_model", None)
-        if lm is None or not hasattr(lm, "layers"):
-            return
-        for layer_idx_str in sorted(loaded_layers):
-            layer = lm.layers[layer_idx_str]
+        mtp = getattr(self._model, "mtp", None)
+        for layer_token in sorted(loaded_layers):
+            if layer_token.startswith("mtp:"):
+                mtp_idx = int(layer_token.split(":", 1)[1])
+                if mtp is None or not hasattr(mtp, "layers") or mtp_idx >= len(mtp.layers):
+                    continue
+                layer = mtp.layers[mtp_idx]
+                layer_prefix = f"mtp.layers.{mtp_idx}"
+            else:
+                if lm is None or not hasattr(lm, "layers") or layer_token not in lm.layers:
+                    continue
+                layer = lm.layers[layer_token]
+                prefix = "model.language_model" if self._uses_model_prefix else "language_model"
+                layer_prefix = f"{prefix}.layers.{layer_token}"
             experts = getattr(getattr(layer, "mlp", None), "experts", None)
             if experts is None or not getattr(experts, "_fp8_native", False):
                 continue
@@ -385,8 +424,7 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
                             dequant = dequant[:, shard_rank * chunk : (shard_rank + 1) * chunk, :]
                 with torch.no_grad():
                     master_local.copy_(dequant)
-                prefix = "model.language_model" if self._uses_model_prefix else "language_model"
-                self._view_loaded_native_keys.add(f"{prefix}.layers.{layer_idx_str}.mlp.experts.{master_name}")
+                self._view_loaded_native_keys.add(f"{layer_prefix}.mlp.experts.{master_name}")
 
     def _quantize_loaded_bf16_to_fp8(self, state_dict: dict[str, Any]) -> None:
         """Quantize BF16 checkpoint weights into native FP8 buffers when fp8_native=True loads a BF16 ckpt."""
@@ -413,16 +451,24 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
             self._bf16_ple_staging = None
 
         # Quantize experts from state_dict (or Ref staging) BF16 grouped tensors into *_fp8 + *_scale_inv
-        for layer_idx_str, layer in lm.layers.items():
+        prefix = "model.language_model" if self._uses_model_prefix else "language_model"
+        layer_items: list[tuple[str, Any]] = [
+            (f"{prefix}.layers.{layer_idx_str}", layer) for layer_idx_str, layer in lm.layers.items()
+        ]
+        mtp = getattr(self._model, "mtp", None)
+        if self.load_mtp and mtp is not None and hasattr(mtp, "layers"):
+            for mtp_idx, layer in enumerate(mtp.layers):
+                layer_items.append((f"mtp.layers.{mtp_idx}", layer))
+
+        for layer_prefix, layer in layer_items:
             experts = getattr(getattr(layer, "mlp", None), "experts", None)
             if experts is None or not getattr(experts, "_fp8_native", False):
                 continue
-            prefix = "model.language_model" if self._uses_model_prefix else "language_model"
             for master_name, fp8_name, scale_name in (
                 ("gate_and_up_projs", "gate_and_up_projs_fp8", "gate_and_up_projs_scale_inv"),
                 ("down_projs", "down_projs_fp8", "down_projs_scale_inv"),
             ):
-                native_key = f"{prefix}.layers.{layer_idx_str}.mlp.experts.{master_name}"
+                native_key = f"{layer_prefix}.mlp.experts.{master_name}"
                 val = state_dict.get(native_key)
                 if val is None:
                     val = self._bf16_expert_staging.pop(native_key, None)
@@ -437,8 +483,8 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
                 with torch.no_grad():
                     fp8_local.copy_(q_t)
                     scale_local.copy_(s_t)
-                self._view_loaded_native_keys.add(f"{prefix}.layers.{layer_idx_str}.mlp.experts.{fp8_name}")
-                self._view_loaded_native_keys.add(f"{prefix}.layers.{layer_idx_str}.mlp.experts.{scale_name}")
+                self._view_loaded_native_keys.add(f"{layer_prefix}.mlp.experts.{fp8_name}")
+                self._view_loaded_native_keys.add(f"{layer_prefix}.mlp.experts.{scale_name}")
                 if not self.fp8_keep_master_weights:
                     state_dict.pop(native_key, None)
         self._bf16_expert_staging.clear()
@@ -463,7 +509,9 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
         try:
             for key, value in hf_state_dict.items():
                 if key.startswith("mtp."):
-                    continue
+                    if not self.load_mtp:
+                        continue
+                    key = _replace_prefix(key, _MTP_HF_TO_NATIVE_PREFIX)
                 if self._table_hf_key_pattern.fullmatch(key):
                     self._view_loaded_native_keys.add(self._table_native_key)
                     continue
@@ -476,9 +524,10 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
                 if self.fp8_native:
                     m_master = _DCP_FP8_MASTER_KEY_RE.match(key)
                     if m_master is not None:
-                        prefix, layer_num, base_proj = m_master.groups()
+                        prefix, ns_prefix, layer_num, base_proj = m_master.groups()
                         self._view_loaded_native_keys.add(f"{prefix}.{base_proj}")
-                        fp8_master_layers_loaded.add(layer_num)
+                        token = f"mtp:{layer_num}" if ns_prefix == "mtp." else layer_num
+                        fp8_master_layers_loaded.add(token)
                         continue
                 if self.fp8_native and expert_layout == "split-fp8":
                     m = _BASE_SPLIT_FP8_EXPERT_PARAM.match(key)
@@ -493,6 +542,18 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
                         else:
                             target = "down_projs_scale_inv" if is_scale else "down_projs_fp8"
                         self._view_loaded_native_keys.add(f"{prefix}.layers.{layer_num}.mlp.experts.{target}")
+                        continue
+                    m_mtp = _MTP_SPLIT_FP8_EXPERT_PARAM.match(key)
+                    if m_mtp is not None:
+                        layer_num = m_mtp.group(1)
+                        proj = m_mtp.group(3)
+                        is_scale = bool(m_mtp.group("scale"))
+                        fp8_expert_layers_loaded.add(f"mtp:{layer_num}")
+                        if proj in ("gate_proj", "up_proj"):
+                            target = "gate_and_up_projs_scale_inv" if is_scale else "gate_and_up_projs_fp8"
+                        else:
+                            target = "down_projs_scale_inv" if is_scale else "down_projs_fp8"
+                        self._view_loaded_native_keys.add(f"mtp.layers.{layer_num}.mlp.experts.{target}")
                         continue
                 filtered_state_dict[key] = value
 

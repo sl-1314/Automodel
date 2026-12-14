@@ -583,8 +583,8 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
             self._bf16_expert_staging.clear()
 
     def forced_hf_dtype_mapping(self, state_dict: dict[str, Any]) -> dict[str, str]:
-        """Return HF export dtype overrides for GDN fp32 tensors and native FP8 tensors."""
-        mapping = dict(super().forced_hf_dtype_mapping(state_dict))
+        """Return HF export dtype overrides for native FP8 tensors, preserving base GDN dtypes."""
+        mapping: dict[str, str] = {}
         if self.fp8_native:
             for key in state_dict:
                 if _HF_FP8_EXPERT_WEIGHT_RE.match(key) or self._table_hf_key_pattern.fullmatch(key):

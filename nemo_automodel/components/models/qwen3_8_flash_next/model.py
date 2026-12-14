@@ -34,7 +34,7 @@ parallelism, or packed sequences, are rejected.
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
 
@@ -743,6 +743,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         num_nextn_predict_layers: int = 0,
         mtp_loss_scaling_factor: float = 0.1,
         mtp_detach_encoder: bool = False,
+        mtp_enable_train: bool = True,
     ) -> None:
         reject_unsupported_tie_word_embeddings(type(self), config)
         if num_nextn_predict_layers not in (0, 1):
@@ -769,16 +770,23 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         self.pad_token_id = config.text_config.pad_token_id if config.text_config.pad_token_id is not None else -1
         self.moe_config = self.model.language_model.moe_config
         self.mtp_detach_encoder = bool(mtp_detach_encoder)
+        self.mtp_enable_train = bool(mtp_enable_train)
         self.mtp_config = MTPConfig(
             num_layers=num_nextn_predict_layers,
             layer_pattern="*" if num_nextn_predict_layers else "",
             loss_scaling_factor=mtp_loss_scaling_factor,
         )
+        mtp_backend = self.backend
+        if self.mtp_config.enabled and not self.mtp_enable_train and getattr(self.backend, "fp8_native", False):
+            mtp_backend = replace(self.backend, fp8_keep_master_weights=False)
         self.mtp = (
-            Qwen3_8_FlashNextMTP(config.text_config, self.mtp_config, self.moe_config, self.backend, dtype)
+            Qwen3_8_FlashNextMTP(config.text_config, self.mtp_config, self.moe_config, mtp_backend, dtype)
             if self.mtp_config.enabled
             else None
         )
+        if self.mtp is not None and not self.mtp_enable_train:
+            for param in self.mtp.parameters():
+                param.requires_grad_(False)
 
         # Match PreTrainedModel behavior so consolidated HF exports preserve
         # generation defaults even for this native nn.Module implementation.
@@ -1087,7 +1095,8 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
                 )
         language_model = self.model.language_model
         mtp_enabled = self.mtp_config.enabled
-        run_mtp = mtp_enabled and self.training
+        run_mtp = mtp_enabled and self.training and self.mtp_enable_train
+        mtp_active = mtp_enabled and self.mtp_enable_train
         pipeline_stage = self.lm_head is None or language_model.embed_tokens is None
         mtp_embed_input = None
         # A non-first pipeline stage receives the previous stage's floating-point
@@ -1097,7 +1106,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
                 raise ValueError("Pipeline hidden states and inputs_embeds cannot both be specified")
             inputs_embeds = input_ids
             input_ids = None
-            if mtp_enabled:
+            if mtp_active:
                 hidden_size = self.config.text_config.hidden_size
                 inputs_embeds, mtp_embed_input = inputs_embeds.split(
                     [inputs_embeds.shape[-1] - hidden_size, hidden_size], dim=-1
@@ -1119,7 +1128,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             mtp=self.mtp if run_mtp else None,
             mtp_embed_input=mtp_embed_input,
             build_mtp_embed_input=language_model.embed_tokens is not None
-            and (run_mtp or (mtp_enabled and pipeline_stage)),
+            and (run_mtp or (mtp_active and pipeline_stage)),
             mtp_detach_encoder=self.mtp_detach_encoder,
             _qwen3_8_flash_next_cp_context=_qwen3_8_flash_next_cp_context,
             **kwargs,
@@ -1127,11 +1136,11 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         last_hidden_state = outputs.last_hidden_state
         if self.lm_head is None:
             logits = last_hidden_state
-            if mtp_enabled:
+            if mtp_active:
                 logits = torch.cat((logits, outputs.mtp_embed_input.to(logits.dtype)), dim=-1)
         else:
             logits = self.lm_head(slice_logits_to_keep(last_hidden_state, logits_to_keep))
-        if mtp_enabled and pipeline_stage and self.lm_head is not None:
+        if mtp_active and pipeline_stage and self.lm_head is not None:
             if outputs.mtp_hidden_states is None:
                 batch_size, sequence_length = last_hidden_state.shape[:2]
                 return (

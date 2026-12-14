@@ -332,7 +332,8 @@ class Qwen3_8_FlashNextStateDictAdapter(Qwen3_5MoeStateDictAdapter):
                 if suffix == "_scale_inv":
                     return []
                 if suffix == "_fp8":
-                    if self.fp8_keep_master_weights:
+                    mtp_frozen = fqn.startswith("mtp.") and self._model is not None and not getattr(self._model, "mtp_enable_train", True)
+                    if self.fp8_keep_master_weights and not mtp_frozen:
                         return []
                     # Ref mode (no BF16 masters): stage BF16 DTensor/Tensor matching grouped layout
                     master_fqn = f"{expert_prefix}.{base_proj}"

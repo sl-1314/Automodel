@@ -484,7 +484,7 @@ def requantize_fp8_experts(model: torch.nn.Module) -> int:
             master = getattr(module, master_name, None)
             fp8_param = getattr(module, fp8_name, None)
             scale_param = getattr(module, scale_name, None)
-            if master is None or fp8_param is None or scale_param is None:
+            if master is None or fp8_param is None or scale_param is None or not master.requires_grad:
                 continue
             if isinstance(master, DTensor):
                 mesh = master.device_mesh

@@ -40,6 +40,7 @@ from nemo_automodel.components.moe.megatron.token_dispatcher import (
     TokenDispatcherConfig,
 )
 from nemo_automodel.components.moe.mxfp8 import select_grouped_mm
+from nemo_automodel.components.moe.deep_gemm_fp8 import deep_gemm_experts_fwd
 from nemo_automodel.components.moe.optimized_ops import _apply_router_weight_fp32, _compile_router_weight_cores
 from nemo_automodel.components.moe.state_dict_utils import create_dtensor_from_local
 from nemo_automodel.shared.import_utils import is_te_min_version, safe_import, safe_import_te
@@ -759,6 +760,55 @@ def _apply_per_expert_output(
     return per_expert_output(values, tokens_per_expert)
 
 
+_FP8_BLOCK_SIZE = 128
+
+
+def dequantize_block_fp8_3d(
+    weight_fp8: torch.Tensor,
+    scale_inv: torch.Tensor,
+    dtype: torch.dtype,
+    block_size: int = _FP8_BLOCK_SIZE,
+) -> torch.Tensor:
+    """Dequantize 3-D ``[E, out, in]`` 128x128 blockwise FP8 expert weights to ``dtype``."""
+    _, out_dim, in_dim = weight_fp8.shape
+    exp_scale = scale_inv.float().repeat_interleave(block_size, dim=1).repeat_interleave(block_size, dim=2)
+    return (weight_fp8.float() * exp_scale[:, :out_dim, :in_dim]).to(dtype)
+
+
+def _init_fp8_expert_storage(module: nn.Module, config: MoEConfig, up_proj_dim: int) -> None:
+    """Register native ``[E, out, in]`` FP8 + FP32 block-scale parameters on an expert module."""
+    e = config.n_routed_experts
+    h = config.expert_dim
+    i = config.moe_inter_dim
+    b = _FP8_BLOCK_SIZE
+    module.register_parameter(
+        "gate_and_up_projs_fp8",
+        nn.Parameter(torch.empty(e, up_proj_dim, h, dtype=torch.float8_e4m3fn), requires_grad=False),
+    )
+    module.register_parameter(
+        "gate_and_up_projs_scale_inv",
+        nn.Parameter(torch.empty(e, (up_proj_dim + b - 1) // b, (h + b - 1) // b, dtype=torch.float32), requires_grad=False),
+    )
+    module.register_parameter(
+        "down_projs_fp8",
+        nn.Parameter(torch.empty(e, h, i, dtype=torch.float8_e4m3fn), requires_grad=False),
+    )
+    module.register_parameter(
+        "down_projs_scale_inv",
+        nn.Parameter(torch.empty(e, (h + b - 1) // b, (i + b - 1) // b, dtype=torch.float32), requires_grad=False),
+    )
+    preserved = dict(getattr(module, "_preserve_parameter_dtypes", None) or {})
+    preserved.update(
+        {
+            "gate_and_up_projs_fp8": torch.float8_e4m3fn,
+            "gate_and_up_projs_scale_inv": torch.float32,
+            "down_projs_fp8": torch.float8_e4m3fn,
+            "down_projs_scale_inv": torch.float32,
+        }
+    )
+    module._preserve_parameter_dtypes = preserved
+
+
 class GroupedExperts(TransposedMatrixModule, nn.Module):
     """
     Sparse MoE implementation using all-gather/reduce-scatter primitives.
@@ -791,8 +841,9 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         # "gmm" is a deprecated compatibility alias for "torch_mm".
         # "torch_mm_mxfp8" dispatches identically but routes the grouped
         # GEMMs through torchao's MXFP8 kernel (see _torch_mm_experts_fwd).
-        self.use_torch_mm = backend is not None and backend.experts in ("gmm", "torch_mm", "torch_mm_mxfp8")
+        self.use_torch_mm = backend is not None and backend.experts in ("gmm", "torch_mm", "torch_mm_mxfp8", "deep_gemm")
         self.use_mxfp8 = backend is not None and backend.experts == "torch_mm_mxfp8"
+        self.use_deep_gemm = backend is not None and backend.experts == "deep_gemm"
         if backend is not None and backend.compile_router_weight:
             _compile_router_weight_cores()
 
@@ -800,13 +851,24 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         # Gated (SwiGLU, Quick-GEGLU): [n_experts, dim, 2*inter_dim]
         # Non-gated (ReLU²): [n_experts, dim, inter_dim]
         up_proj_dim = config.moe_inter_dim * 2 if self.is_gated else config.moe_inter_dim
-        self.gate_and_up_projs = nn.Parameter(
-            torch.empty(config.n_routed_experts, config.expert_dim, up_proj_dim, dtype=config.dtype)
+        self._fp8_native = bool(backend is not None and getattr(backend, "fp8_native", False))
+        self._fp8_keep_master_weights = bool(
+            backend is None or getattr(backend, "fp8_keep_master_weights", True)
         )
-
-        self.down_projs = nn.Parameter(
-            torch.empty(config.n_routed_experts, config.moe_inter_dim, config.expert_dim, dtype=config.dtype)
-        )
+        if self.use_deep_gemm and not self._fp8_native:
+            raise ValueError("experts='deep_gemm' requires backend.fp8_native=True.")
+        if not self._fp8_native or self._fp8_keep_master_weights:
+            self.gate_and_up_projs = nn.Parameter(
+                torch.empty(config.n_routed_experts, config.expert_dim, up_proj_dim, dtype=config.dtype)
+            )
+            self.down_projs = nn.Parameter(
+                torch.empty(config.n_routed_experts, config.moe_inter_dim, config.expert_dim, dtype=config.dtype)
+            )
+        else:
+            self.gate_and_up_projs = None
+            self.down_projs = None
+        if self._fp8_native:
+            _init_fp8_expert_storage(self, config, up_proj_dim)
 
         if self.expert_bias:
             self.gate_up_proj_bias = nn.Parameter(torch.empty(config.n_routed_experts, up_proj_dim, dtype=config.dtype))
@@ -871,7 +933,7 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
                 pad = torch.zeros(pad_shape, dtype=local_tensor.dtype, device=local_tensor.device)
                 local_padded = torch.cat([local_tensor, pad], dim=0)
             else:
-                local_padded = local_tensor
+                local_padded = local_tensor.contiguous()
             gathered = [torch.empty_like(local_padded) for _ in range(ep_size)]
             dist.all_gather(gathered, local_padded, group=ep_group)
             gathered = [g[:n] for g, n in zip(gathered, gathered_lens)]
@@ -926,8 +988,9 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         input_dtype = x.dtype
 
         # Get the projection tensor for EP mesh extraction
-        if isinstance(self.gate_and_up_projs, DTensor):
-            ep_mesh = self.gate_and_up_projs.device_mesh
+        ep_ref = self.gate_and_up_projs if self.gate_and_up_projs is not None else self.gate_and_up_projs_fp8
+        if isinstance(ep_ref, DTensor):
+            ep_mesh = ep_ref.device_mesh
             assert ep_mesh is not None
             assert ep_mesh.ndim == 1, "We only support 1D mesh for MoE"
             ep_size = ep_mesh.size()
@@ -947,12 +1010,53 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
         # the (typically bf16) activations. When the weights are already in the
         # activation dtype these casts are no-ops.
         compute_dtype = x.dtype
-        gate_and_up_projs = (
-            self.gate_and_up_projs.to_local() if isinstance(self.gate_and_up_projs, DTensor) else self.gate_and_up_projs
-        ).to(compute_dtype)
-        down_projs = (self.down_projs.to_local() if isinstance(self.down_projs, DTensor) else self.down_projs).to(
-            compute_dtype
-        )
+        if self.use_deep_gemm:
+            gate_and_up_projs = (
+                (
+                    self.gate_and_up_projs.to_local()
+                    if isinstance(self.gate_and_up_projs, DTensor)
+                    else self.gate_and_up_projs
+                ).to(compute_dtype)
+                if self.gate_and_up_projs is not None
+                else None
+            )
+            down_projs = (
+                (self.down_projs.to_local() if isinstance(self.down_projs, DTensor) else self.down_projs).to(
+                    compute_dtype
+                )
+                if self.down_projs is not None
+                else None
+            )
+        elif self.gate_and_up_projs is not None:
+            gate_and_up_projs = (
+                self.gate_and_up_projs.to_local()
+                if isinstance(self.gate_and_up_projs, DTensor)
+                else self.gate_and_up_projs
+            ).to(compute_dtype)
+            down_projs = (
+                self.down_projs.to_local() if isinstance(self.down_projs, DTensor) else self.down_projs
+            ).to(compute_dtype)
+        else:
+            gu_fp8 = (
+                self.gate_and_up_projs_fp8.to_local()
+                if isinstance(self.gate_and_up_projs_fp8, DTensor)
+                else self.gate_and_up_projs_fp8
+            )
+            gu_s = (
+                self.gate_and_up_projs_scale_inv.to_local()
+                if isinstance(self.gate_and_up_projs_scale_inv, DTensor)
+                else self.gate_and_up_projs_scale_inv
+            )
+            d_fp8 = (
+                self.down_projs_fp8.to_local() if isinstance(self.down_projs_fp8, DTensor) else self.down_projs_fp8
+            )
+            d_s = (
+                self.down_projs_scale_inv.to_local()
+                if isinstance(self.down_projs_scale_inv, DTensor)
+                else self.down_projs_scale_inv
+            )
+            gate_and_up_projs = dequantize_block_fp8_3d(gu_fp8, gu_s, compute_dtype).transpose(1, 2)
+            down_projs = dequantize_block_fp8_3d(d_fp8, d_s, compute_dtype).transpose(1, 2)
         gate_up_proj_bias = (
             (
                 self.gate_up_proj_bias.to_local()
@@ -1156,7 +1260,43 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
                 torch.ones_like(permuted_probs) if self.config.apply_router_weight_after_down else permuted_probs
             )
 
-            if self.expert_bias:
+            if self.use_deep_gemm:
+                gu_fp8 = (
+                    self.gate_and_up_projs_fp8.to_local()
+                    if isinstance(self.gate_and_up_projs_fp8, DTensor)
+                    else self.gate_and_up_projs_fp8
+                )
+                gu_s = (
+                    self.gate_and_up_projs_scale_inv.to_local()
+                    if isinstance(self.gate_and_up_projs_scale_inv, DTensor)
+                    else self.gate_and_up_projs_scale_inv
+                )
+                d_fp8 = (
+                    self.down_projs_fp8.to_local() if isinstance(self.down_projs_fp8, DTensor) else self.down_projs_fp8
+                )
+                d_s = (
+                    self.down_projs_scale_inv.to_local()
+                    if isinstance(self.down_projs_scale_inv, DTensor)
+                    else self.down_projs_scale_inv
+                )
+                output2 = deep_gemm_experts_fwd(
+                    permuted_x,
+                    gate_and_up_projs,
+                    gu_fp8,
+                    gu_s,
+                    down_projs,
+                    d_fp8,
+                    d_s,
+                    tokens_per_expert,
+                    activation_probs,
+                    self.expert_activation_grouped,
+                    gate_up_proj_bias=gate_up_proj_bias if self.expert_bias else None,
+                    down_proj_bias=down_proj_bias if self.expert_bias else None,
+                    apply_router_weight_after_down=self.config.apply_router_weight_after_down,
+                    permuted_probs=permuted_probs,
+                    apply_bias_fn=_apply_bias,
+                )
+            elif self.expert_bias:
                 # torch._grouped_mm does not support bias yet (raises
                 # "RuntimeError: Bias not supported yet" as of PyTorch 2.10).
                 # Apply bias manually after each grouped GEMM via _apply_bias.
@@ -1205,9 +1345,43 @@ class GroupedExperts(TransposedMatrixModule, nn.Module):
                 y.scatter_add_(0, scatter_ids, output2.float())
         else:
             # Dummy computation for gradient flow
-            output1 = torch.matmul(x[0] * 0, gate_and_up_projs[0])
+            gu0 = (
+                gate_and_up_projs[0]
+                if gate_and_up_projs is not None
+                else dequantize_block_fp8_3d(
+                    (
+                        self.gate_and_up_projs_fp8.to_local()
+                        if isinstance(self.gate_and_up_projs_fp8, DTensor)
+                        else self.gate_and_up_projs_fp8
+                    )[:1],
+                    (
+                        self.gate_and_up_projs_scale_inv.to_local()
+                        if isinstance(self.gate_and_up_projs_scale_inv, DTensor)
+                        else self.gate_and_up_projs_scale_inv
+                    )[:1],
+                    x.dtype,
+                )[0].t()
+            )
+            d0 = (
+                down_projs[0]
+                if down_projs is not None
+                else dequantize_block_fp8_3d(
+                    (
+                        self.down_projs_fp8.to_local()
+                        if isinstance(self.down_projs_fp8, DTensor)
+                        else self.down_projs_fp8
+                    )[:1],
+                    (
+                        self.down_projs_scale_inv.to_local()
+                        if isinstance(self.down_projs_scale_inv, DTensor)
+                        else self.down_projs_scale_inv
+                    )[:1],
+                    x.dtype,
+                )[0].t()
+            )
+            output1 = torch.matmul(x[0] * 0, gu0)
             output1_ = self.expert_activation_grouped(output1, weights[0, 0, None].unsqueeze(0))
-            output2 = torch.matmul(output1_, down_projs[0])
+            output2 = torch.matmul(output1_, d0)
             if post_expert_output is not None:
                 output2 = post_expert_output(output2)
             if per_expert_output is not None:
@@ -1542,6 +1716,8 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
         # routes the grouped
         # GEMMs through torchao's MXFP8 kernel (see _torch_mm_experts_fwd).
         self.use_mxfp8 = backend is not None and backend.experts == "torch_mm_mxfp8"
+        self.use_deep_gemm = backend is not None and backend.experts == "deep_gemm"
+        self.fp8_dispatch = bool(backend is not None and getattr(backend, "fp8_dispatch", False))
         if backend is not None and backend.compile_router_weight:
             _compile_router_weight_cores()
         # Benchmark-only (BackendConfig.benchmark_static_routing, validated there): routing
@@ -1608,13 +1784,24 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
         # Gated (SwiGLU, Quick-GEGLU): [n_experts, dim, 2*inter_dim]
         # Non-gated (ReLU²): [n_experts, dim, inter_dim]
         up_proj_dim = config.moe_inter_dim * 2 if self.is_gated else config.moe_inter_dim
-        self.gate_and_up_projs = nn.Parameter(
-            torch.empty(config.n_routed_experts, config.expert_dim, up_proj_dim, dtype=config.dtype)
+        self._fp8_native = bool(backend is not None and getattr(backend, "fp8_native", False))
+        self._fp8_keep_master_weights = bool(
+            backend is None or getattr(backend, "fp8_keep_master_weights", True)
         )
-
-        self.down_projs = nn.Parameter(
-            torch.empty(config.n_routed_experts, config.moe_inter_dim, config.expert_dim, dtype=config.dtype)
-        )
+        if self.use_deep_gemm and not self._fp8_native:
+            raise ValueError("experts='deep_gemm' requires backend.fp8_native=True.")
+        if not self._fp8_native or self._fp8_keep_master_weights:
+            self.gate_and_up_projs = nn.Parameter(
+                torch.empty(config.n_routed_experts, config.expert_dim, up_proj_dim, dtype=config.dtype)
+            )
+            self.down_projs = nn.Parameter(
+                torch.empty(config.n_routed_experts, config.moe_inter_dim, config.expert_dim, dtype=config.dtype)
+            )
+        else:
+            self.gate_and_up_projs = None
+            self.down_projs = None
+        if self._fp8_native:
+            _init_fp8_expert_storage(self, config, up_proj_dim)
 
         if self.expert_bias:
             self.gate_up_proj_bias = nn.Parameter(torch.empty(config.n_routed_experts, up_proj_dim, dtype=config.dtype))
@@ -1644,6 +1831,7 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
             moe_hybridep_num_sms=self.dispatcher_num_sms,
             moe_share_token_dispatcher=self.dispatcher_share_token_dispatcher,
             moe_deepep_async_dispatch=self.dispatcher_async_dispatch,
+            moe_deepep_fp8_dispatch=self.fp8_dispatch,
             moe_hybridep_permute_fusion=self.dispatcher_hybridep_permute_fusion,
             moe_hybridep_compact_routing=self.dispatcher_hybridep_compact_routing,
             moe_hybridep_num_sms_preprocessing=self.dispatcher_hybridep_num_sms_preprocessing,
@@ -1808,86 +1996,143 @@ class GroupedExpertsDeepEP(TransposedMatrixModule, nn.Module):
         # the (typically bf16) activations. When the weights are already in the
         # activation dtype these casts are no-ops.
         compute_dtype = permuted_local_hidden_states.dtype
-        gate_and_up_projs = self.gate_and_up_projs.to_local().to(compute_dtype)
-        down_projs = self.down_projs.to_local().to(compute_dtype)
+        _to_local = lambda t: t.to_local() if isinstance(t, DTensor) else t
+        if self.use_deep_gemm:
+            gate_and_up_projs = (
+                _to_local(self.gate_and_up_projs).to(compute_dtype) if self.gate_and_up_projs is not None else None
+            )
+            down_projs = _to_local(self.down_projs).to(compute_dtype) if self.down_projs is not None else None
+        elif self.gate_and_up_projs is not None:
+            gate_and_up_projs = _to_local(self.gate_and_up_projs).to(compute_dtype)
+            down_projs = _to_local(self.down_projs).to(compute_dtype)
+        else:
+            gate_and_up_projs = dequantize_block_fp8_3d(
+                _to_local(self.gate_and_up_projs_fp8),
+                _to_local(self.gate_and_up_projs_scale_inv),
+                compute_dtype,
+            ).transpose(1, 2)
+            down_projs = dequantize_block_fp8_3d(
+                _to_local(self.down_projs_fp8),
+                _to_local(self.down_projs_scale_inv),
+                compute_dtype,
+            ).transpose(1, 2)
 
         router_weight_already_applied = False
         if self._has_dispatched_rows(permuted_local_hidden_states, tokens_per_expert):
-            tokens_per_expert_gpu = tokens_per_expert.to(device=permuted_local_hidden_states.device, non_blocking=True)
-            gate_up_output_bytes = (
-                permuted_local_hidden_states.shape[0]
-                * gate_and_up_projs.shape[-1]
-                * permuted_local_hidden_states.element_size()
-            )
-
-            # Retain bounded MLP recomputation for biased experts. Bias-free
-            # dispatches use whole grouped GEMMs: small row chunks introduce
-            # expensive gradient copies and redundant activation recomputation.
-            chunk_applies_router_weight = (
-                self.config.apply_router_weight_after_down and post_expert_output is None and per_expert_output is None
-            )
-            if self.expert_bias and not self.use_mxfp8 and gate_up_output_bytes > _EXPERT_MLP_CHUNK_BYTES:
-                output2 = _checkpointed_chunked_expert_mlp(
+            if self.use_deep_gemm:
+                output2 = deep_gemm_experts_fwd(
                     permuted_local_hidden_states,
                     gate_and_up_projs,
+                    _to_local(self.gate_and_up_projs_fp8),
+                    _to_local(self.gate_and_up_projs_scale_inv),
                     down_projs,
-                    self.gate_up_proj_bias.to_local(),
-                    self.down_proj_bias.to_local(),
-                    tokens_per_expert_gpu,
-                    permuted_probs if post_expert_output is None and per_expert_output is None else activation_probs,
-                    self.expert_activation,
-                    chunk_applies_router_weight,
-                )
-                router_weight_already_applied = chunk_applies_router_weight
-            elif self.expert_bias:
-                # torch._grouped_mm does not support bias yet (raises
-                # "RuntimeError: Bias not supported yet" as of PyTorch 2.10).
-                # Apply bias manually after each grouped GEMM via _apply_bias.
-                # select_grouped_mm routes through torchao MXFP8 (with the contiguous-
-                # operand relayout) when use_mxfp8, else plain torch._grouped_mm.
-                offs = tokens_per_expert_gpu.cumsum(dim=0).to(torch.int32)
-                grouped_mm = select_grouped_mm(self.use_mxfp8)
-                output1 = grouped_mm(permuted_local_hidden_states, gate_and_up_projs, offs)
-                gate_up_proj_bias = self.gate_up_proj_bias.to_local()
-                # MXFP8: the grouped_mm wrapper clamps its quant input (see
-                # select_grouped_mm) so a bias-shifted value can't overflow the e8m0
-                # block scale -> nan (seen on gpt-oss). The bias-add stays a bf16
-                # separate add (torchao v0.17.0 has no bias arg). bf16 path unchanged.
-                # Selective checkpointing can cache GEMM outputs for recomputation.
-                output1 = _apply_bias(output1, gate_up_proj_bias, tokens_per_expert)
-                output1 = self.expert_activation(output1, activation_probs)
-                output2 = grouped_mm(output1, down_projs, offs)
-                down_bias = self.down_proj_bias.to_local()
-                output2 = _apply_bias(
-                    output2,
-                    down_bias,
+                    _to_local(self.down_projs_fp8),
+                    _to_local(self.down_projs_scale_inv),
                     tokens_per_expert,
-                    None if self.config.apply_router_weight_after_down else permuted_probs,
-                )
-            else:
-                output2 = _torch_mm_experts_fwd(
-                    permuted_local_hidden_states,
-                    gate_and_up_projs,
-                    down_projs,
-                    tokens_per_expert_gpu,
                     activation_probs,
                     self.expert_activation,
-                    use_mxfp8=self.use_mxfp8,
-                    # moe_tail skips the down projection's GEMM in a recompute whose combine is cached — sound
-                    # only while nothing reads that output. A post-expert callback does, and would save an
-                    # uninitialised tensor for its own backward, so it keeps the GEMM (review of #4395).
-                    defer_down_proj=self.dispatcher_recompute_cache == "moe_tail"
-                    and post_expert_output is None
-                    and per_expert_output is None,
+                    gate_up_proj_bias=_to_local(self.gate_up_proj_bias) if self.expert_bias else None,
+                    down_proj_bias=_to_local(self.down_proj_bias) if self.expert_bias else None,
+                    apply_router_weight_after_down=self.config.apply_router_weight_after_down,
+                    permuted_probs=permuted_probs,
+                    apply_bias_fn=_apply_bias,
                 )
+            else:
+                tokens_per_expert_gpu = tokens_per_expert.to(
+                    device=permuted_local_hidden_states.device, non_blocking=True
+                )
+                gate_up_output_bytes = (
+                    permuted_local_hidden_states.shape[0]
+                    * gate_and_up_projs.shape[-1]
+                    * permuted_local_hidden_states.element_size()
+                )
+
+                # Retain bounded MLP recomputation for biased experts. Bias-free
+                # dispatches use whole grouped GEMMs: small row chunks introduce
+                # expensive gradient copies and redundant activation recomputation.
+                chunk_applies_router_weight = (
+                    self.config.apply_router_weight_after_down and post_expert_output is None and per_expert_output is None
+                )
+                if self.expert_bias and not self.use_mxfp8 and gate_up_output_bytes > _EXPERT_MLP_CHUNK_BYTES:
+                    output2 = _checkpointed_chunked_expert_mlp(
+                        permuted_local_hidden_states,
+                        gate_and_up_projs,
+                        down_projs,
+                        self.gate_up_proj_bias.to_local(),
+                        self.down_proj_bias.to_local(),
+                        tokens_per_expert_gpu,
+                        permuted_probs if post_expert_output is None and per_expert_output is None else activation_probs,
+                        self.expert_activation,
+                        chunk_applies_router_weight,
+                    )
+                    router_weight_already_applied = chunk_applies_router_weight
+                elif self.expert_bias:
+                    # torch._grouped_mm does not support bias yet (raises
+                    # "RuntimeError: Bias not supported yet" as of PyTorch 2.10).
+                    # Apply bias manually after each grouped GEMM via _apply_bias.
+                    # select_grouped_mm routes through torchao MXFP8 (with the contiguous-
+                    # operand relayout) when use_mxfp8, else plain torch._grouped_mm.
+                    offs = tokens_per_expert_gpu.cumsum(dim=0).to(torch.int32)
+                    grouped_mm = select_grouped_mm(self.use_mxfp8)
+                    output1 = grouped_mm(permuted_local_hidden_states, gate_and_up_projs, offs)
+                    gate_up_proj_bias = self.gate_up_proj_bias.to_local()
+                    # MXFP8: the grouped_mm wrapper clamps its quant input (see
+                    # select_grouped_mm) so a bias-shifted value can't overflow the e8m0
+                    # block scale -> nan (seen on gpt-oss). The bias-add stays a bf16
+                    # separate add (torchao v0.17.0 has no bias arg). bf16 path unchanged.
+                    # Selective checkpointing can cache GEMM outputs for recomputation.
+                    output1 = _apply_bias(output1, gate_up_proj_bias, tokens_per_expert)
+                    output1 = self.expert_activation(output1, activation_probs)
+                    output2 = grouped_mm(output1, down_projs, offs)
+                    down_bias = self.down_proj_bias.to_local()
+                    output2 = _apply_bias(
+                        output2,
+                        down_bias,
+                        tokens_per_expert,
+                        None if self.config.apply_router_weight_after_down else permuted_probs,
+                    )
+                else:
+                    output2 = _torch_mm_experts_fwd(
+                        permuted_local_hidden_states,
+                        gate_and_up_projs,
+                        down_projs,
+                        tokens_per_expert_gpu,
+                        activation_probs,
+                        self.expert_activation,
+                        use_mxfp8=self.use_mxfp8,
+                        # moe_tail skips the down projection's GEMM in a recompute whose combine is cached — sound
+                        # only while nothing reads that output. A post-expert callback does, and would save an
+                        # uninitialised tensor for its own backward, so it keeps the GEMM (review of #4395).
+                        defer_down_proj=self.dispatcher_recompute_cache == "moe_tail"
+                        and post_expert_output is None
+                        and per_expert_output is None,
+                    )
         else:
             # Preserve the dispatch autograd edge even when this rank receives no
             # tokens: its backward must still participate in EP communication.
-            output1 = torch.matmul(permuted_local_hidden_states, gate_and_up_projs[0])
+            gu0 = (
+                gate_and_up_projs[0]
+                if gate_and_up_projs is not None
+                else dequantize_block_fp8_3d(
+                    _to_local(self.gate_and_up_projs_fp8)[:1],
+                    _to_local(self.gate_and_up_projs_scale_inv)[:1],
+                    compute_dtype,
+                )[0].t()
+            )
+            d0 = (
+                down_projs[0]
+                if down_projs is not None
+                else dequantize_block_fp8_3d(
+                    _to_local(self.down_projs_fp8)[:1],
+                    _to_local(self.down_projs_scale_inv)[:1],
+                    compute_dtype,
+                )[0].t()
+            )
+            output1 = torch.matmul(permuted_local_hidden_states, gu0)
             if self.expert_bias:
                 output1 = _apply_bias(output1, self.gate_up_proj_bias.to_local(), tokens_per_expert)
             output1_ = self.expert_activation(output1, activation_probs)
-            output2 = torch.matmul(output1_, down_projs[0])
+            output2 = torch.matmul(output1_, d0)
             if self.expert_bias:
                 output2 = _apply_bias(
                     output2,
@@ -2672,8 +2917,24 @@ def _init_weights(module, buffer_device: torch.device, init_std: float = 0.02):
 
     with torch.device(buffer_device):
         if isinstance(module, (GroupedExperts, GroupedExpertsDeepEP)):
-            to_local(module.gate_and_up_projs).normal_(mean=0.0, std=init_std)
-            to_local(module.down_projs).normal_(mean=0.0, std=init_std)
+            if module.gate_and_up_projs is not None:
+                to_local(module.gate_and_up_projs).normal_(mean=0.0, std=init_std)
+                to_local(module.down_projs).normal_(mean=0.0, std=init_std)
+            if getattr(module, "_fp8_native", False):
+                for fp8_name, scale_name in (
+                    ("gate_and_up_projs_fp8", "gate_and_up_projs_scale_inv"),
+                    ("down_projs_fp8", "down_projs_scale_inv"),
+                ):
+                    fp8_t = to_local(getattr(module, fp8_name))
+                    scale_t = to_local(getattr(module, scale_name))
+                    if fp8_t.device.type != "meta":
+                        fp8_t.copy_(
+                            torch.empty(fp8_t.shape, device=fp8_t.device, dtype=torch.float32)
+                            .normal_(mean=0.0, std=init_std)
+                            .to(torch.float8_e4m3fn)
+                        )
+                    if scale_t.device.type != "meta":
+                        scale_t.fill_(1.0)
             if module.expert_bias:
                 to_local(module.gate_up_proj_bias).zero_()
                 to_local(module.down_proj_bias).zero_()

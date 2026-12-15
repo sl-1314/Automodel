@@ -493,7 +493,19 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
             self.num_embeddings_per_rank = 0
         else:
             self._set_owner_geometry(process_group)
-        self.weight = self._new_local_shard(device=device, dtype=dtype, requires_grad=True)
+        is_fp8_storage = dtype == torch.float8_e4m3fn
+        self.weight = self._new_local_shard(
+            device=device,
+            dtype=dtype,
+            requires_grad=not is_fp8_storage,
+        )
+        if is_fp8_storage:
+            self._preserve_parameter_dtypes = {"weight": torch.float8_e4m3fn}
+            self.register_buffer(
+                "weight_scale",
+                torch.ones(1, dtype=torch.bfloat16, device=device),
+                persistent=True,
+            )
         self.reset_parameters()
 
     def _new_local_shard(
@@ -643,7 +655,24 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
     def reset_parameters(self) -> None:
         """Initialize the rank-local weight with a finite normal distribution."""
         local_weight = self.weight.to_local() if isinstance(self.weight, DTensor) else self.weight
+        if local_weight.device.type == "meta":
+            return
+        if local_weight.dtype == torch.float8_e4m3fn:
+            if hasattr(self, "weight_scale") and self.weight_scale.device.type != "meta":
+                self.weight_scale.fill_(1.0)
+            init_vals = torch.empty(local_weight.shape, device=local_weight.device, dtype=torch.float32).normal_(
+                mean=0.0, std=self.initializer_range
+            )
+            local_weight.copy_(init_vals.to(torch.float8_e4m3fn))
+            return
         nn.init.normal_(local_weight, mean=0.0, std=self.initializer_range)
+
+    def _dequantize_lookup(self, values: torch.Tensor) -> torch.Tensor:
+        if values.dtype == torch.float8_e4m3fn:
+            scale = getattr(self, "weight_scale", None)
+            out = values.to(torch.bfloat16)
+            return out * scale.to(torch.bfloat16) if scale is not None else out
+        return values
 
     def _use_capacity_mode(self) -> bool:
         """Whether lookups run without a device-to-host read (capacity mode): a per-table opt-in, never automatic."""
@@ -719,7 +748,8 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
         valid = (received_ids >= 0).unsqueeze(-1)
         local_ids = (received_ids - self.vocab_start_index).clamp_(0, self.num_embeddings_per_rank - 1)
         local_weight = self.weight.to_local(grad_placements=self.weight.placements)
-        owned_values = F.embedding(local_ids, local_weight) * valid.to(local_weight.dtype)
+        owned_values = self._dequantize_lookup(F.embedding(local_ids, local_weight))
+        owned_values = owned_values * valid.to(owned_values.dtype)
         returned_padded = _PaddedAllToAll.apply(owned_values, self.process_group)
         returned_values = returned_padded.index_select(0, send_rows)
         return returned_values[unsort_indices].reshape(*original_shape, self.embedding_dim)
@@ -1053,7 +1083,9 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
         if self.process_group is None:
             if isinstance(self.weight, DTensor):
                 raise RuntimeError("A single-rank reference Engram table must not carry a distributed weight")
-            return F.embedding(flattened_ids, self.weight).reshape(*original_shape, self.embedding_dim)
+            return self._dequantize_lookup(F.embedding(flattened_ids, self.weight)).reshape(
+                *original_shape, self.embedding_dim
+            )
         if not isinstance(self.weight, DTensor):
             raise RuntimeError(
                 "The distributed Engram table was used before its owner shard became a global DTensor; "
@@ -1081,7 +1113,7 @@ class Qwen3_8_FlashNextOwnerShardedEmbedding(nn.Module):
         self._validate_received_ids(received_ids, output_split_sizes)
         local_ids = received_ids - self.vocab_start_index
         local_weight = self.weight.to_local(grad_placements=self.weight.placements)
-        owned_values = F.embedding(local_ids, local_weight)
+        owned_values = self._dequantize_lookup(F.embedding(local_ids, local_weight))
         returned_values = _FixedCapacityAllToAll.apply(
             owned_values,
             output_split_sizes,

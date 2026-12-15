@@ -256,15 +256,21 @@ def shard_batch_for_qwen3_8_flash_next_cp(
         "max_seqlen_kv",
     )
     packed_cu_seqlens = batch.pop("cu_seqlens", None)
+    document_ids = batch.pop("_packed_seq_ids", None)
     loader_seq_lens = batch.pop("seq_lens", None)
     loader_seq_lens_padded = batch.pop("seq_lens_padded", None)
+    if packed_cu_seqlens is None and document_ids is not None:
+        packed_cu_seqlens = packed_boundaries_from_document_ids(document_ids)
+        if packed_cu_seqlens is not None:
+            batch.pop("attention_mask", None)
+            batch.pop("padding_mask", None)
     if packed_cu_seqlens is None and loader_seq_lens is not None:
         packed_cu_seqlens = packed_boundaries_from_seq_lens(
             loader_seq_lens,
             seq_lens_padded=loader_seq_lens_padded,
             total_tokens=batch["input_ids"].shape[1],
         )
-    supported_packed_keys = {"cu_seqlens", "seq_lens", "seq_lens_padded"}
+    supported_packed_keys = {"cu_seqlens", "seq_lens", "seq_lens_padded", "_packed_seq_ids"}
     unsupported_packed_keys = [
         key for key in packed_keys if key not in supported_packed_keys and batch.get(key) is not None
     ]
@@ -530,8 +536,38 @@ def packed_boundaries_from_seq_lens(
     return boundaries
 
 
+def packed_boundaries_from_document_ids(document_ids: torch.Tensor) -> torch.Tensor | None:
+    """Convert the batched packing contract's document IDs to physical document boundaries."""
+    ids = document_ids.detach().to("cpu")
+    if ids.ndim == 1:
+        ids = ids.unsqueeze(0)
+    if ids.ndim != 2 or ids.is_floating_point() or ids.dtype == torch.bool or ids.shape[1] == 0:
+        raise ValueError(
+            "_packed_seq_ids must be a non-empty integer [batch, sequence] tensor of document IDs; "
+            f"got shape={tuple(document_ids.shape)}, dtype={document_ids.dtype}"
+        )
+    if bool((ids < 0).any()):
+        raise ValueError("_packed_seq_ids must be non-negative: one-based document IDs with zero at padding")
+    if ids.shape[0] != 1:
+        if int(ids.max()) <= 1:
+            return None
+        raise ValueError(
+            f"Qwen3.8-Flash-Next packed sequences require one packed row per forward, got batch={ids.shape[0]}; "
+            "set step_scheduler.local_batch_size to 1"
+        )
+    row = ids[0]
+    if bool(((row[:-1] == 0) & (row[1:] > 0)).any()):
+        raise NotImplementedError(
+            "Qwen3.8-Flash-Next packed sequences require contiguous documents with padding only at the row "
+            "tail, but _packed_seq_ids has padding before a document"
+        )
+    starts = torch.nonzero(row[1:] != row[:-1]).flatten() + 1
+    return torch.cat((starts.new_zeros(1), starts, starts.new_tensor([row.numel()])))
+
+
 __all__ = [
     "Qwen3_8_FlashNextCPContext",
+    "packed_boundaries_from_document_ids",
     "packed_boundaries_from_seq_lens",
     "qwen3_8_flash_next_cp_all_gather",
     "qwen3_8_flash_next_cp_left_halo",

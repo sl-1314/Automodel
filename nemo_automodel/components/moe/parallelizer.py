@@ -1161,21 +1161,23 @@ def apply_fsdp(
                 and moe_module.experts.runtime.mok_config.precision == "mxfp8"
             ):
                 raise ValueError("MoK MXFP8 currently requires ep_shard size 1")
-            # Apply FSDP on dim=1 for grouped experts since we may have more
-            # shards than experts (dim=0).
-            # Preserve the enclosing policy's parameter, reduction, and input-cast
-            # settings so FP32 master weights still compute in param_dtype (required
-            # by BF16 grouped-MM / TE kernels). Experts are an internal FSDP boundary, so
-            # their policy does not override the activation dtype returned to the
-            # rest of the block.
-            fully_shard(
-                moe_module.experts,
-                mesh=ep_shard_mesh,
-                shard_placement_fn=_moe_shard_placement,
-                reshard_after_forward=experts_reshard_after_forward,
-                mp_policy=experts_mp_policy,
-                offload_policy=offload_policy,
-            )
+            preserved_expert_names = set(getattr(moe_module.experts, "_preserve_parameter_dtypes", {}) or ())
+            expert_ignored_params = {
+                param
+                for pname, param in moe_module.experts.named_parameters(recurse=False)
+                if pname in preserved_expert_names
+            }
+            all_expert_params = set(moe_module.experts.parameters(recurse=False))
+            if len(expert_ignored_params) < len(all_expert_params):
+                fully_shard(
+                    moe_module.experts,
+                    mesh=ep_shard_mesh,
+                    shard_placement_fn=_moe_shard_placement,
+                    reshard_after_forward=experts_reshard_after_forward,
+                    mp_policy=experts_mp_policy,
+                    offload_policy=offload_policy,
+                    ignored_params=expert_ignored_params or None,
+                )
         # If FSDP is disabled for grouped experts because the parameters are already
         # fully sharded by PP and EP, then we need to explicitly remove the parameters
         # from FSDP for the transformer block.

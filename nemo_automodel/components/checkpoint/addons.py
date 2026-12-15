@@ -828,7 +828,11 @@ def _maybe_strip_quantization_config(model_part: nn.Module, config=None) -> None
     if config is None or not hasattr(config, "quantization_config"):
         return
 
-    _QUANTIZED_DTYPES = frozenset({torch.uint8, torch.int8})
+    adapter = getattr(model_part, "state_dict_adapter", None)
+    if getattr(adapter, "exports_quantized_hf", False):
+        return
+
+    _QUANTIZED_DTYPES = frozenset({torch.uint8, torch.int8, torch.float8_e4m3fn})
     if any(p.dtype in _QUANTIZED_DTYPES for p in model_part.parameters()):
         return
 

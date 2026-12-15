@@ -34,7 +34,7 @@ parallelism, or packed sequences, are rejected.
 from __future__ import annotations
 
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any
 
@@ -53,6 +53,12 @@ from nemo_automodel.components.distributed.pipelining.media import next_vlm_medi
 from nemo_automodel.components.models.common import BackendConfig
 from nemo_automodel.components.models.common.hf_checkpointing_mixin import HFCheckpointingMixin
 from nemo_automodel.components.models.common.lm_head import LMHead, slice_logits_to_keep
+from nemo_automodel.components.models.common.mtp import (
+    MTPConfig,
+    MTPContextParallelInputs,
+    prepare_mtp_context_parallel_inputs,
+)
+from nemo_automodel.components.models.common.packing import PackedMaskType
 from nemo_automodel.components.models.common.tie_word_embeddings import (
     TieSupport,
     reject_unsupported_tie_word_embeddings,
@@ -71,6 +77,7 @@ from nemo_automodel.shared.utils import dtype_from_str as get_dtype
 from .config import Qwen3_8_FlashNextConfig, Qwen3_8_FlashNextTextConfig
 from .cp import (
     Qwen3_8_FlashNextCPContext,
+    packed_boundaries_from_document_ids,
     packed_boundaries_from_seq_lens,
     shard_batch_for_qwen3_8_flash_next_cp,
 )
@@ -81,6 +88,7 @@ from .engram import (
     qwen3_8_flash_next_ngram_layout,
 )
 from .layers import Qwen3_8_FlashNextDecoderLayer, Qwen3_8_FlashNextHyperConnection
+from .mtp import Qwen3_8_FlashNextMTP, Qwen3_8_FlashNextMTPBatch, next_token_embeddings
 from .state_dict_adapter import Qwen3_8_FlashNextStateDictAdapter
 from .vision import Qwen3_8_FlashNextVisionModel, qwen3_8_flash_next_image_position_ids
 
@@ -104,6 +112,18 @@ _PACKED_SEQUENCE_KEYS = (
 @dataclass
 class Qwen3_8_FlashNextCausalLMOutput(CausalLMOutputWithPast):
     """Causal-LM output with optional per-layer HC states for parity capture."""
+
+    mtp_per_depth_h: list[torch.Tensor] | None = None
+    mtp_loss_scaling_factor: float | None = None
+
+
+@dataclass
+class Qwen3_8_FlashNextTextModelOutput(BaseModelOutputWithPast):
+    """Decoder output with optional MTP tensors."""
+
+    mtp_hidden_states: torch.Tensor | None = None
+    mtp_embed_input: torch.Tensor | None = None
+    mtp_document_ids: torch.Tensor | None = None
 
 
 def _qwen3_8_flash_next_backend(backend: BackendConfig | None = None) -> BackendConfig:
@@ -229,9 +249,10 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
                         "torch.distributed initialization so its rows are owner-sharded. "
                         "Pass an explicit tiny engram_table_config only for a single-rank test."
                     )
+                table_dtype = torch.float8_e4m3fn if backend.fp8_native else self.model_dtype
                 table = table_config.build(
                     process_group=engram_process_group,
-                    dtype=self.model_dtype,
+                    dtype=table_dtype,
                     # The owner group is the FSDP mesh of the pipeline stage that
                     # holds this layer; the parallelizer binds it.
                     bind_owner_group_later=engram_process_group is None and distributed,
@@ -297,42 +318,31 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
         past_key_values: Cache | None = None,
         use_cache: bool | None = None,
         output_hidden_states: bool | None = None,
+        mtp: Qwen3_8_FlashNextMTP | None = None,
+        mtp_embed_input: torch.Tensor | None = None,
+        build_mtp_embed_input: bool = False,
+        mtp_detach_encoder: bool = False,
         _qwen3_8_flash_next_cp_context: Qwen3_8_FlashNextCPContext | None = None,
         **attn_kwargs: Any,
-    ) -> BaseModelOutputWithPast:
-        """Run the HC decoder and final HC mixer.
-
-        Args:
-            input_ids: Raw tokenizer IDs of shape ``[batch, sequence]``. They
-                remain required when ``inputs_embeds`` is supplied and this
-                stage holds the PLE layer, because PLE hashes the raw IDs.
-            inputs_embeds: Optional precomputed token/vision embeddings of shape
-                ``[batch, sequence, hidden_size]``, or on a non-first pipeline
-                stage the incoming flattened HC state of shape
-                ``[batch, sequence, hc_count * hidden_size]``.
-            attention_mask: Optional mask of shape ``[batch, sequence]`` or a
-                backend-specific attention mask.
-            position_ids: Optional positions of shape ``[batch, sequence]`` or
-                ``[axes, batch, sequence]``.
-            padding_mask: Optional mask ``[batch, sequence]`` where ``True`` is padding.
-            past_key_values: KV/SSM cache; unsupported by this training backend.
-            use_cache: Cache request; ``True`` is unsupported.
-            output_hidden_states: Include embedding, per-layer HC, and final
-                collapsed states for parity diagnostics.
-            _qwen3_8_flash_next_cp_context: Internal contiguous CP metadata. Its replicated
-                raw-ID and padding tensors have shape ``[batch,
-                global_sequence]``; model activations remain local
-                ``[batch, sequence, hidden]`` tensors.
-            **attn_kwargs: Attention backend metadata.
-
-        Returns:
-            A base-model output whose ``last_hidden_state`` has shape
-            ``[batch, sequence, hidden_size]``, or the flattened HC state
-            ``[batch, sequence, hc_count * hidden_size]`` on a pipeline stage
-            without the final HC mixer.
-        """
+    ) -> Qwen3_8_FlashNextTextModelOutput:
+        """Run the HC decoder and final HC mixer."""
         if past_key_values is not None or use_cache:
             raise NotImplementedError("Qwen3.8-Flash-Next training does not support recurrent or KV caches")
+        document_ids = attn_kwargs.pop("_packed_seq_ids", None)
+        if document_ids is not None and attn_kwargs.get("cu_seqlens") is None:
+            packed_reference = input_ids if input_ids is not None else inputs_embeds
+            if packed_reference is None:
+                raise ValueError("_packed_seq_ids require input_ids or inputs_embeds")
+            if document_ids.ndim == 2 and document_ids.shape != packed_reference.shape[:2]:
+                raise ValueError(
+                    f"_packed_seq_ids of shape {tuple(document_ids.shape)} do not match the batch "
+                    f"{tuple(packed_reference.shape[:2])}"
+                )
+            packed_boundaries = packed_boundaries_from_document_ids(document_ids)
+            if packed_boundaries is not None:
+                attn_kwargs["cu_seqlens"] = packed_boundaries.to(packed_reference.device)
+                attention_mask = None
+                padding_mask = None
         loader_seq_lens = attn_kwargs.pop("seq_lens", None)
         loader_seq_lens_padded = attn_kwargs.pop("seq_lens_padded", None)
         if attn_kwargs.get("qkv_format") in (None, "thd"):
@@ -362,6 +372,7 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
                 raise NotImplementedError(
                     "Qwen3.8-Flash-Next context parallelism requires a non-packed [batch, local_sequence] attention mask"
                 )
+        mtp_following_embeds = None
         if input_ids is None:
             if any(layer.ple is not None for layer in self.layers.values()):
                 raise ValueError("input_ids are required because Qwen3.8-Flash-Next PLE hashes raw token IDs")
@@ -370,7 +381,19 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
         if inputs_embeds is None:
             if self.embed_tokens is None:
                 raise ValueError("inputs_embeds must be provided for pipeline stages without embed_tokens")
-            inputs_embeds = self.embed_tokens(input_ids)
+            if build_mtp_embed_input and _qwen3_8_flash_next_cp_context is not None:
+                cp_context = _qwen3_8_flash_next_cp_context
+                following = min(
+                    cp_context.local_sequence_start + input_ids.shape[1], cp_context.global_sequence_length - 1
+                )
+                following_ids = cp_context.global_input_ids[:, following : following + 1].to(input_ids.dtype)
+                inputs_embeds, mtp_following_embeds = self.embed_tokens(
+                    torch.cat((input_ids, following_ids), dim=1)
+                ).split([input_ids.shape[1], 1], dim=1)
+            else:
+                inputs_embeds = self.embed_tokens(input_ids)
+        elif build_mtp_embed_input and self.embed_tokens is None:
+            raise ValueError("The MTP next-token embeddings are built on the stage that owns embed_tokens")
         if input_ids is None:
             input_ids = torch.zeros(inputs_embeds.shape[:2], dtype=torch.long, device=inputs_embeds.device)
 
@@ -410,6 +433,15 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
         rotary_width = cos.shape[-1] // 2
         freqs_cis = torch.cat((cos[..., :rotary_width], sin[..., :rotary_width]), dim=-1)
 
+        if build_mtp_embed_input:
+            mtp_embed_input = next_token_embeddings(
+                inputs_embeds,
+                following_embeds=mtp_following_embeds,
+                padding_mask=padding_mask,
+                cu_seqlens=attn_kwargs.get("cu_seqlens"),
+                cp_context=_qwen3_8_flash_next_cp_context,
+            )
+
         hidden_states = inputs_embeds
         captured_states: list[torch.Tensor] | None = [hidden_states] if output_hidden_states else None
         for layer in self.layers.values():
@@ -426,16 +458,42 @@ class Qwen3_8_FlashNextTextModelBackend(nn.Module):
             if captured_states is not None:
                 captured_states.append(hidden_states)
 
+        mtp_hidden_states = None
+        mtp_document_ids = None
+        if mtp is not None:
+            if mtp_embed_input is None:
+                raise ValueError("The Qwen3.8-Flash-Next MTP head requires the next-token embeddings")
+            mtp_streams = hidden_states.detach() if mtp_detach_encoder else hidden_states
+            mtp_embed = mtp_embed_input.detach() if mtp_detach_encoder else mtp_embed_input
+            (mtp_hidden_states,) = mtp(
+                mtp_streams,
+                embed_inputs=(mtp_embed,),
+                freqs_cis=freqs_cis,
+                attention_mask=attention_mask,
+                padding_mask=padding_mask,
+                cp_context=_qwen3_8_flash_next_cp_context,
+                **attn_kwargs,
+            )
+            mtp_document_ids = torch.zeros(batch_size, sequence_length, dtype=torch.int32, device=hidden_states.device)
+            packed_cu_seqlens = attn_kwargs.get("cu_seqlens")
+            if packed_cu_seqlens is not None and _qwen3_8_flash_next_cp_context is None:
+                boundaries = packed_cu_seqlens.reshape(-1).to(device=hidden_states.device, dtype=torch.long)
+                positions = torch.arange(sequence_length, device=hidden_states.device)
+                mtp_document_ids = torch.searchsorted(boundaries[1:], positions, right=True).to(torch.int32)[None]
+
         # A non-final pipeline stage has no mixer and hands the flattened HC
         # state to the next stage unchanged.
         if self.hyper_connection_mixer is not None:
             hidden_states, _ = self.hyper_connection_mixer.mix(hidden_states)
             if captured_states is not None:
                 captured_states.append(hidden_states)
-        return BaseModelOutputWithPast(
+        return Qwen3_8_FlashNextTextModelOutput(
             last_hidden_state=hidden_states,
             past_key_values=None,
             hidden_states=tuple(captured_states) if captured_states is not None else None,
+            mtp_hidden_states=mtp_hidden_states,
+            mtp_embed_input=mtp_embed_input,
+            mtp_document_ids=mtp_document_ids,
         )
 
     @torch.no_grad()
@@ -627,6 +685,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
     # instead of their BF16 rounding.
     _keep_in_fp32_modules = ["rotary_emb", "rotary_pos_emb"]
     _owns_cp_attention = True
+    packed_mask_type: PackedMaskType = "document_ids"
     # Packed (THD) training and packed CP are owned by the model's
     # route-indexed QSA path for the listed CUDA backends.
     _packed_cp_attn_backends = ("flex", "fa4")
@@ -645,7 +704,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         supports_cp: bool = True
         supports_pp: bool = True
         supports_ep: bool = True
-        supports_mtp_cp: bool = False
+        supports_mtp_cp: bool = True
 
     @classmethod
     def from_config(
@@ -681,8 +740,17 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         engram_table_config: Qwen3_8_FlashNextEngramTableConfig | None = None,
         logits_dtype: torch.dtype | None = None,
         moe_overrides: dict[str, Any] | None = None,
+        num_nextn_predict_layers: int = 0,
+        mtp_loss_scaling_factor: float = 0.1,
+        mtp_detach_encoder: bool = False,
+        mtp_enable_train: bool = True,
     ) -> None:
         reject_unsupported_tie_word_embeddings(type(self), config)
+        if num_nextn_predict_layers not in (0, 1):
+            raise ValueError(
+                "Qwen3.8-Flash-Next supports num_nextn_predict_layers=0 (no MTP head) or 1 "
+                f"(the checkpoint's MTP head); got {num_nextn_predict_layers}"
+            )
         super().__init__()
         self.config = config
         self.backend = _qwen3_8_flash_next_backend(backend)
@@ -701,7 +769,24 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         self.vocab_size = config.text_config.vocab_size
         self.pad_token_id = config.text_config.pad_token_id if config.text_config.pad_token_id is not None else -1
         self.moe_config = self.model.language_model.moe_config
-        self.mtp = None
+        self.mtp_detach_encoder = bool(mtp_detach_encoder)
+        self.mtp_enable_train = bool(mtp_enable_train)
+        self.mtp_config = MTPConfig(
+            num_layers=num_nextn_predict_layers,
+            layer_pattern="*" if num_nextn_predict_layers else "",
+            loss_scaling_factor=mtp_loss_scaling_factor,
+        )
+        mtp_backend = self.backend
+        if self.mtp_config.enabled and not self.mtp_enable_train and getattr(self.backend, "fp8_native", False):
+            mtp_backend = replace(self.backend, fp8_keep_master_weights=False)
+        self.mtp = (
+            Qwen3_8_FlashNextMTP(config.text_config, self.mtp_config, self.moe_config, mtp_backend, dtype)
+            if self.mtp_config.enabled
+            else None
+        )
+        if self.mtp is not None and not self.mtp_enable_train:
+            for param in self.mtp.parameters():
+                param.requires_grad_(False)
 
         # Match PreTrainedModel behavior so consolidated HF exports preserve
         # generation defaults even for this native nn.Module implementation.
@@ -730,6 +815,8 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
                 dtype=dtype,
                 pretrained_model_name_or_path=getattr(config, "_name_or_path", None)
                 or getattr(config, "name_or_path", None),
+                model=self,
+                load_mtp=self.mtp_config.enabled,
             )
 
     def get_input_embeddings(self) -> nn.Module:
@@ -765,11 +852,12 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             because the model consumes their local shards directly.
         """
         parameters: set[nn.Parameter] = set()
+        owner_mesh = fsdp_mesh._flatten() if fsdp_mesh.ndim > 1 else fsdp_mesh
         for layer in self.model.language_model.layers.values():
             if layer.ple is None:
                 continue
             table = layer.ple.ple_embedding.ngram_embedding
-            parameter = table.parallelize_weight(fsdp_mesh)
+            parameter = table.parallelize_weight(owner_mesh)
             if id(parameter) not in {id(registered) for registered in self.parameters()}:
                 raise RuntimeError("The parallelized Engram DTensor is not registered on the Qwen3.8-Flash-Next model")
             parameters.add(parameter)
@@ -801,6 +889,8 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         mixer_fqn = f"{layers_prefix}hyper_connection_mixer"
         if mixer_fqn not in stage_modules[-1]:
             stage_modules[-1].append(mixer_fqn)
+        if self.mtp is not None and "mtp" not in stage_modules[-1]:
+            stage_modules[-1].append("mtp")
         return stage_modules
 
     def get_pipeline_stage_metas(
@@ -837,6 +927,8 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             )
         text_config = self.config.text_config
         hc_width = text_config.hc_count * text_config.hidden_size
+        if self.mtp_config.enabled:
+            hc_width += text_config.hidden_size
         if is_first:
             inputs_meta = (torch.empty(microbatch_size, seq_len, device="meta", dtype=torch.long),)
         else:
@@ -845,7 +937,30 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         output_width = text_config.vocab_size if self.lm_head is not None else hc_width
         output_dtype = (self.lm_head.logits_dtype or dtype) if self.lm_head is not None else dtype
         outputs_meta = (torch.empty(microbatch_size, seq_len, output_width, device="meta", dtype=output_dtype),)
+        if self.mtp_config.enabled and self.lm_head is not None:
+            outputs_meta = (
+                *outputs_meta,
+                torch.empty(microbatch_size, seq_len, text_config.hidden_size, device="meta", dtype=dtype),
+                torch.empty(microbatch_size, seq_len, device="meta", dtype=torch.int32),
+            )
         return inputs_meta, outputs_meta
+
+    def prepare_mtp_inputs_for_cp(
+        self, batch: Qwen3_8_FlashNextMTPBatch, *, ignore_index: int = -100
+    ) -> MTPContextParallelInputs:
+        """Shift the MTP targets in global order before the batch is sharded for context parallelism."""
+        input_ids = batch["input_ids"]
+        cu_seqlens = batch.get("cu_seqlens")
+        if cu_seqlens is None and batch.get("_packed_seq_ids") is not None:
+            cu_seqlens = packed_boundaries_from_document_ids(batch["_packed_seq_ids"])
+            if cu_seqlens is not None:
+                cu_seqlens = cu_seqlens.to(input_ids.device)
+        mtp_batch = {"input_ids": input_ids, "labels": batch["labels"]}
+        if cu_seqlens is not None:
+            mtp_batch["cu_seqlens"] = cu_seqlens
+        return prepare_mtp_context_parallel_inputs(
+            mtp_batch, num_depths=self.mtp_config.num_layers, ignore_index=ignore_index
+        )
 
     def prepare_model_inputs_for_cp(self, batch: dict[str, Any], *, num_chunks: int = 1) -> dict[str, Any]:
         """Return Qwen3.8-Flash-Next's contiguous model-owned CP batch sharder.
@@ -897,9 +1012,11 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         n_images_per_sample: torch.Tensor | None = None,
         pixel_values_videos: torch.Tensor | None = None,
         video_grid_thw: torch.Tensor | None = None,
+        mtp_per_depth_input_ids: tuple[torch.Tensor, ...] | None = None,
+        mtp_per_depth_position_ids: tuple[torch.Tensor, ...] | None = None,
         _qwen3_8_flash_next_cp_context: Qwen3_8_FlashNextCPContext | None = None,
         **kwargs: Any,
-    ) -> Qwen3_8_FlashNextCausalLMOutput:
+    ) -> Qwen3_8_FlashNextCausalLMOutput | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run the decoder on text or image-text input and project final HC-mixed states.
 
         Args:
@@ -952,7 +1069,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
                 with context parallelism, pipeline parallelism, or packed
                 sequences.
         """
-        del labels, n_images_per_sample
+        del labels, n_images_per_sample, mtp_per_depth_input_ids, mtp_per_depth_position_ids
         if use_cache:
             raise NotImplementedError("Qwen3.8-Flash-Next training does not support caches")
         if pixel_values_videos is not None or video_grid_thw is not None:
@@ -976,11 +1093,12 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
                 raise NotImplementedError(
                     "Qwen3.8-Flash-Next image inputs are not supported with pipeline parallelism; use pp_size=1"
                 )
-            if kwargs.get("qkv_format") == "thd" or any(kwargs.get(key) is not None for key in _PACKED_SEQUENCE_KEYS):
-                raise NotImplementedError(
-                    "Qwen3.8-Flash-Next image inputs are not supported with packed sequences; "
-                    "use padded [batch, sequence] batches"
-                )
+        language_model = self.model.language_model
+        mtp_enabled = self.mtp_config.enabled
+        run_mtp = mtp_enabled and self.training and self.mtp_enable_train
+        mtp_active = mtp_enabled and self.mtp_enable_train
+        pipeline_stage = self.lm_head is None or language_model.embed_tokens is None
+        mtp_embed_input = None
         # A non-first pipeline stage receives the previous stage's floating-point
         # HC state in the input_ids slot.
         if input_ids is not None and input_ids.is_floating_point():
@@ -988,6 +1106,11 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
                 raise ValueError("Pipeline hidden states and inputs_embeds cannot both be specified")
             inputs_embeds = input_ids
             input_ids = None
+            if mtp_active:
+                hidden_size = self.config.text_config.hidden_size
+                inputs_embeds, mtp_embed_input = inputs_embeds.split(
+                    [inputs_embeds.shape[-1] - hidden_size, hidden_size], dim=-1
+                )
         capture_all_hidden_states = output_hidden_states is True
         return_hidden_states = (
             output_hidden_states if output_hidden_states is not None else self.config.output_hidden_states
@@ -1002,20 +1125,41 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
             mm_token_type_ids=mm_token_type_ids,
             past_key_values=past_key_values,
             output_hidden_states=capture_all_hidden_states,
+            mtp=self.mtp if run_mtp else None,
+            mtp_embed_input=mtp_embed_input,
+            build_mtp_embed_input=language_model.embed_tokens is not None
+            and (run_mtp or (mtp_active and pipeline_stage)),
+            mtp_detach_encoder=self.mtp_detach_encoder,
             _qwen3_8_flash_next_cp_context=_qwen3_8_flash_next_cp_context,
             **kwargs,
         )
         last_hidden_state = outputs.last_hidden_state
-        logits = (
-            last_hidden_state
-            if self.lm_head is None
-            else self.lm_head(slice_logits_to_keep(last_hidden_state, logits_to_keep))
-        )
+        if self.lm_head is None:
+            logits = last_hidden_state
+            if mtp_active:
+                logits = torch.cat((logits, outputs.mtp_embed_input.to(logits.dtype)), dim=-1)
+        else:
+            logits = self.lm_head(slice_logits_to_keep(last_hidden_state, logits_to_keep))
+        if mtp_active and pipeline_stage and self.lm_head is not None:
+            if outputs.mtp_hidden_states is None:
+                batch_size, sequence_length = last_hidden_state.shape[:2]
+                return (
+                    logits,
+                    torch.zeros_like(last_hidden_state),
+                    torch.zeros(batch_size, sequence_length, dtype=torch.int32, device=last_hidden_state.device),
+                )
+            return logits, outputs.mtp_hidden_states, outputs.mtp_document_ids
         if capture_all_hidden_states:
             hidden_states = outputs.hidden_states
         else:
             hidden_states = last_hidden_state if return_hidden_states else None
-        return Qwen3_8_FlashNextCausalLMOutput(logits=logits, past_key_values=None, hidden_states=hidden_states)
+        return Qwen3_8_FlashNextCausalLMOutput(
+            logits=logits,
+            past_key_values=None,
+            hidden_states=hidden_states,
+            mtp_per_depth_h=None if outputs.mtp_hidden_states is None else [outputs.mtp_hidden_states],
+            mtp_loss_scaling_factor=None if outputs.mtp_hidden_states is None else self.mtp_config.loss_scaling_factor,
+        )
 
     @torch.no_grad()
     def initialize_weights(
@@ -1023,12 +1167,7 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         buffer_device: torch.device | None = None,
         dtype: torch.dtype = torch.bfloat16,
     ) -> None:
-        """Initialize checkpoint-free model weights.
-
-        Args:
-            buffer_device: Target device for backend initializers.
-            dtype: Final model parameter dtype, excluding intrinsic fp32 GDN state.
-        """
+        """Initialize checkpoint-free model weights."""
         if buffer_device is None:
             buffer_device = (
                 torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
@@ -1036,6 +1175,8 @@ class Qwen3_8_FlashNextForConditionalGeneration(HFCheckpointingMixin, nn.Module,
         if self.model.visual is not None:
             self.model.visual.reset_parameters()
         self.model.language_model.init_weights(buffer_device)
+        if self.mtp is not None:
+            self.mtp.init_weights(buffer_device, init_std=self.config.text_config.initializer_range)
         if self.lm_head is not None:
             std = self.config.text_config.hidden_size**-0.5
             nn.init.trunc_normal_(self.lm_head.weight, mean=0.0, std=std, a=-3 * std, b=3 * std)

@@ -829,7 +829,7 @@ class BackendConfig:
     rms_norm: Literal["torch", "torch_fp32", "te", "quack"] = "torch_fp32"
     rope: Literal["torch", "quack", "triton"] = "torch"
     rope_fusion: bool = HAVE_TE and torch.cuda.is_available()
-    experts: Literal["torch", "te", "gmm", "torch_mm", "torch_mm_mxfp8"] = (
+    experts: Literal["torch", "te", "gmm", "torch_mm", "torch_mm_mxfp8", "deep_gemm"] = (
         "torch_mm" if torch.cuda.is_available() else "torch"
     )
     dispatcher: Literal["torch", "deepep", "hybridep", "uccl_ep", "nccl_ep", "mok"] = (
@@ -919,6 +919,9 @@ class BackendConfig:
     # Valid ONLY with fake_balanced_gate=True and fake_gate_noise=0.0 (enforced in
     # __post_init__), where that metadata is constant by construction. Default False.
     benchmark_static_routing: bool = False
+    fp8_native: bool = False
+    fp8_keep_master_weights: bool = True
+    fp8_dispatch: bool = False
     cuda_graph: CudaGraphConfig = field(default_factory=CudaGraphConfig)
 
     def __post_init__(self) -> None:
@@ -1990,12 +1993,20 @@ def cast_frozen_modules_to_compute_dtype(
                 return False
             subtree, _, _ = subtree.rpartition(".")
 
+    preserved_ids = {
+        id(tensor)
+        for module in model.modules()
+        for attr_name in getattr(module, "_preserve_parameter_dtypes", {})
+        for tensor in (module._parameters.get(attr_name), module._buffers.get(attr_name))
+        if tensor is not None
+    }
+
     # Parameters: cast frozen plain floats and plain floats in mixed adapter subtrees; leave
     # all other trainable params and every sharded (DTensor) param to FSDP mixed precision.
     for name, param in named_params:
         if (param.requires_grad and not _is_in_subtrees(name, mixed_subtrees)) or _is_fp32_pinned(name):
             continue
-        if id(param) in kept_ids or (DTensor and isinstance(param, DTensor)):
+        if id(param) in kept_ids or id(param) in preserved_ids or (DTensor and isinstance(param, DTensor)):
             continue
         if param.is_floating_point() and param.dtype != compute_dtype:
             param.data = param.data.to(compute_dtype)
@@ -2013,6 +2024,8 @@ def cast_frozen_modules_to_compute_dtype(
 
     for name, buf in model.named_buffers():
         if not _is_in_subtrees(name, buffer_subtrees) or _is_fp32_pinned(name):
+            continue
+        if id(buf) in preserved_ids:
             continue
         if buf.is_floating_point() and buf.dtype != compute_dtype:
             owner_name, _, leaf = name.rpartition(".")

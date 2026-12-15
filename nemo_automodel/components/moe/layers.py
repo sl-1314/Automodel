@@ -905,7 +905,7 @@ class MoE(nn.Module):
             )
             self.experts = GroupedExperts(config, backend=backend)
         elif backend.dispatcher in ("deepep", "hybridep", "uccl_ep", "nccl_ep"):
-            if backend.experts in ("gmm", "torch_mm", "torch_mm_mxfp8"):
+            if backend.experts in ("gmm", "torch_mm", "torch_mm_mxfp8", "deep_gemm"):
                 self.experts = GroupedExpertsDeepEP(
                     config,
                     backend=backend,

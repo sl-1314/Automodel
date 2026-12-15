@@ -289,6 +289,9 @@ class Qwen3_8_FlashNextGatedDeltaNet(CPAwareGatedDeltaNet):
                 # window. Canonical IDs prevent reused labels joining disjoint documents.
                 kwargs["attention_mask"] = document_ids
                 kwargs["indices"] = torch.arange(hidden_states.shape[1], device=hidden_states.device)
+                # FLA caches its boundary helpers by tensor identity. A fresh tensor per call makes a checkpointed
+                # forward and its recomputation run the same operations when another micro-batch ran in between.
+                cu_seqlens = cu_seqlens.clone()
             return super().forward(hidden_states, cu_seqlens=cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, **kwargs)
         self._packed_global_cu_seqlens = cu_seqlens
         self._packed_global_cu_seqlens_cpu = cu_seqlens_cpu
@@ -941,7 +944,7 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         *,
-        input_ids: torch.Tensor,
+        input_ids: torch.Tensor | None = None,
         freqs_cis: torch.Tensor,
         attention_mask: torch.Tensor | None = None,
         padding_mask: torch.Tensor | None = None,
@@ -979,6 +982,8 @@ class Qwen3_8_FlashNextDecoderLayer(nn.Module):
 
         hidden_states = self._expand_initial_streams(hidden_states)
         if self.ple is not None:
+            if input_ids is None:
+                raise ValueError("input_ids are required because Qwen3.8-Flash-Next PLE hashes raw token IDs")
             sequence_ids = self._ple_sequence_ids(input_ids, cp_context, attn_kwargs.get("cu_seqlens"))
             hidden_states = hidden_states + self.ple(
                 hidden_states, input_ids, cp_context=cp_context, sequence_ids=sequence_ids
